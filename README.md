@@ -16,6 +16,14 @@ Local-first, harness-agnostic shared knowledge factory, zero-exposure secrets br
 ## Build & Install
 
 ```bash
+make check    # Run go vet, -race tests, CGO_ENABLED=0 tests, and static build
+make build    # Compile static bin/cortex (CGO_ENABLED=0 -trimpath -ldflags="-s -w")
+make install  # Symlink bin/cortex to ~/.local/bin and .agents/skills/agent-cortex to ~/.agents/skills
+```
+
+Or build directly with Go:
+
+```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cortex ./cmd/cortex
 install -m 0755 cortex ~/.local/bin/cortex
 ```
@@ -65,6 +73,10 @@ cortex harness install claude-code
 
 ## Documentation
 
+- [Agent Instructions](AGENTS.md)
+- [Engineering Specification](docs/SPEC.md)
+- [Roadmap](docs/ROADMAP.md)
+- [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
 - [Architecture](doc/architecture.md)
 - [Security Model](doc/security.md)
 - [Multi-PC Sync](doc/sync.md)
