@@ -11,8 +11,9 @@ import (
 
 // ExitError carries an explicit process exit code (1, 2, or 3).
 type ExitError struct {
-	Code int
-	Err  error
+	Code   int
+	Err    error
+	Silent bool
 }
 
 func (e *ExitError) Error() string {

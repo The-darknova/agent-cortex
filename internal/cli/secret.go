@@ -1,0 +1,303 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/danny/agent-cortex/internal/store"
+	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/spf13/cobra"
+)
+
+func init() {
+	RegisterCommand(newSecretCmd)
+}
+
+func newSecretCmd(app *App) *cobra.Command {
+	parent := &cobra.Command{
+		Use:   "secret",
+		Short: "Manage zero-exposure encrypted vault secrets (never exports plaintext)",
+	}
+
+	var (
+		setScope     string
+		setDesc      string
+		setAllowBins []string
+		setStdin     bool
+		setClipboard bool
+	)
+	setCmd := &cobra.Command{
+		Use:   "set <key>",
+		Short: "Store a secret via no-echo TTY prompt, --stdin, or --from-clipboard",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 {
+				return NewExitError(2, "secret set requires exactly 1 positional argument (<key>); never pass secret values as CLI arguments")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			key := args[0]
+			if err := vault.ValidateKey(key); err != nil {
+				return WrapExitError(2, err)
+			}
+			if setStdin && setClipboard {
+				return NewExitError(2, "--stdin and --from-clipboard are mutually exclusive")
+			}
+
+			var secretVal string
+			switch {
+			case setStdin:
+				raw, err := io.ReadAll(app.Stdin)
+				if err != nil {
+					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
+				}
+				secretVal = strings.TrimRight(string(raw), "\r\n")
+				clear(raw)
+			case setClipboard:
+				val, err := app.clipboard().ReadAndClear()
+				if err != nil {
+					return WrapExitError(1, err)
+				}
+				secretVal = val
+			default:
+				pw, err := app.tty().ReadPassphrase(fmt.Sprintf("Secret value for %s: ", key))
+				if err != nil {
+					return WrapExitError(3, fmt.Errorf("%w: %v", vault.ErrAuthDenied, err))
+				}
+				secretVal = strings.TrimRight(string(pw), "\r\n")
+				clear(pw)
+			}
+			if secretVal == "" {
+				return NewExitError(2, "secret value must not be empty")
+			}
+
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				CreateIfMissing:  true,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+			})
+			if err != nil {
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
+
+			if err := v.Set(
+				key,
+				secretVal,
+				setScope,
+				setDesc,
+				setAllowBins,
+				cmd.Flags().Changed("scope"),
+				cmd.Flags().Changed("desc"),
+				cmd.Flags().Changed("allow-bin"),
+			); err != nil {
+				return WrapExitError(2, err)
+			}
+			if err := v.Save(); err != nil {
+				return WrapExitError(1, err)
+			}
+
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, map[string]any{
+					"status": "ok",
+					"key":    key,
+				})
+			}
+			_, err = fmt.Fprintf(app.Stdout, "status=ok key=%s\n", key)
+			return err
+		},
+	}
+	setCmd.Flags().StringVar(&setScope, "scope", "global", "Secret scope tag")
+	setCmd.Flags().StringVar(&setDesc, "desc", "", "Secret description")
+	setCmd.Flags().StringArrayVar(&setAllowBins, "allow-bin", nil, "Restrict execution to specific binary name or path")
+	setCmd.Flags().BoolVar(&setStdin, "stdin", false, "Read secret value from stdin")
+	setCmd.Flags().BoolVar(&setClipboard, "from-clipboard", false, "Read secret value once from clipboard and clear it")
+
+	var (
+		impScope     string
+		impAllowBins []string
+	)
+	importCmd := &cobra.Command{
+		Use:   "import <file.env>",
+		Short: "Import secrets from a .env file into vault.enc",
+		Args:  UsageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			raw, err := os.ReadFile(args[0])
+			if err != nil {
+				return WrapExitError(1, fmt.Errorf("read %q: %w", args[0], err))
+			}
+			defer clear(raw)
+
+			pairs, err := vault.ParseDotEnv(raw)
+			if err != nil {
+				return WrapExitError(2, fmt.Errorf("parse %q: %w", args[0], err))
+			}
+			if len(pairs) == 0 {
+				return NewExitError(2, "no entries found in env file")
+			}
+
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				CreateIfMissing:  true,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+			})
+			if err != nil {
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
+
+			if err := v.ImportPairs(pairs, impScope, impAllowBins, cmd.Flags().Changed("scope"), cmd.Flags().Changed("allow-bin")); err != nil {
+				return WrapExitError(2, err)
+			}
+			if err := v.Save(); err != nil {
+				return WrapExitError(1, err)
+			}
+
+			keys := make([]string, 0, len(pairs))
+			for _, p := range pairs {
+				keys = append(keys, p.Key)
+			}
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, map[string]any{
+					"status":   "ok",
+					"imported": len(pairs),
+					"keys":     keys,
+				})
+			}
+			_, err = fmt.Fprintf(app.Stdout, "status=ok imported=%d keys=%s\n", len(pairs), strings.Join(keys, ","))
+			return err
+		},
+	}
+	importCmd.Flags().StringVar(&impScope, "scope", "global", "Scope tag for imported secrets")
+	importCmd.Flags().StringArrayVar(&impAllowBins, "allow-bin", nil, "Restrict imported secrets to specific binary")
+
+	var listScope string
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List secret metadata without revealing values",
+		Args:  UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			if _, err := os.Stat(vaultPath); errors.Is(err, os.ErrNotExist) {
+				if app.JSONMode {
+					return WriteJSON(app.Stdout, map[string]any{"secrets": []vault.VaultEntrySummary{}})
+				}
+				_, werr := fmt.Fprintln(app.Stdout, "none")
+				return werr
+			}
+
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+			})
+			if err != nil {
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
+
+			items := v.List(listScope)
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, map[string]any{"secrets": items})
+			}
+			if len(items) == 0 {
+				_, err = fmt.Fprintln(app.Stdout, "none")
+				return err
+			}
+			for _, it := range items {
+				bins := strings.Join(it.AllowedBins, ",")
+				if bins == "" {
+					bins = "*"
+				}
+				if _, err := fmt.Fprintf(app.Stdout, "%s scope=%s bins=%s updated_at=%s desc=%q\n",
+					it.Key, it.Scope, bins, it.UpdatedAt, it.Description); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	listCmd.Flags().StringVar(&listScope, "scope", "", "Filter secrets by scope")
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete <key>",
+		Short: "Soft-delete (tombstone) a secret from vault.enc",
+		Args:  UsageArgs(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			key := args[0]
+			if err := vault.ValidateKey(key); err != nil {
+				return WrapExitError(2, err)
+			}
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+			})
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return WrapExitError(1, fmt.Errorf("vault not found at %s", vaultPath))
+				}
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
+
+			if err := v.Delete(key); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return WrapExitError(1, fmt.Errorf("secret %q not found", key))
+				}
+				return WrapExitError(1, err)
+			}
+			if err := v.Save(); err != nil {
+				return WrapExitError(1, err)
+			}
+
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, map[string]any{"deleted": key})
+			}
+			_, err = fmt.Fprintf(app.Stdout, "deleted=%s\n", key)
+			return err
+		},
+	}
+
+	parent.AddCommand(setCmd, importCmd, listCmd, deleteCmd)
+	return parent
+}
+
+func mapVaultOpenErr(err error) error {
+	if errors.Is(err, vault.ErrAuthDenied) {
+		return WrapExitError(3, err)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return WrapExitError(3, fmt.Errorf("vault.enc does not exist: %w", err))
+	}
+	return WrapExitError(1, err)
+}

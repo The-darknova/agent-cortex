@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/danny/agent-cortex/internal/store"
+	"github.com/danny/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -33,6 +34,18 @@ func newIndexCmd(app *App) *cobra.Command {
 			if err != nil {
 				return WrapExitError(1, err)
 			}
+			if stats.VaultExists {
+				// Non-interactive check only: never prompt /dev/tty during `cortex index`.
+				if v, verr := vault.Open(vaultPath, cs.DeviceID(), vault.PassphraseOptions{
+					UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+					AllowInteractive: false,
+					Keyring:          app.keyring(),
+				}); verr == nil {
+					cnt := len(v.List(""))
+					stats.VaultEntries = &cnt
+					v.Close()
+				}
+			}
 
 			if app.JSONMode {
 				return WriteJSON(app.Stdout, stats)
@@ -48,7 +61,11 @@ func newIndexCmd(app *App) *cobra.Command {
 func formatCompactIndex(s *store.IndexStats) string {
 	vaultState := "absent"
 	if s.VaultExists {
-		vaultState = "present"
+		if s.VaultEntries != nil {
+			vaultState = fmt.Sprintf("present(%d)", *s.VaultEntries)
+		} else {
+			vaultState = "present"
+		}
 	}
 	digestAt := s.LastDigestAt
 	if digestAt == "" {

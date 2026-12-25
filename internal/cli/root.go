@@ -8,6 +8,7 @@ import (
 
 	"github.com/danny/agent-cortex/internal/config"
 	"github.com/danny/agent-cortex/internal/store"
+	"github.com/danny/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -25,6 +26,32 @@ type App struct {
 	ConfigExp  bool
 	Cfg        *config.Config
 	JSONMode   bool
+
+	// Injectable hooks for tests (nil defaults to OS implementations).
+	Keyring   vault.Keyring
+	TTY       vault.TTYPrompt
+	Clipboard vault.Clipboard
+}
+
+func (a *App) keyring() vault.Keyring {
+	if a.Keyring != nil {
+		return a.Keyring
+	}
+	return vault.OSKeyring{}
+}
+
+func (a *App) tty() vault.TTYPrompt {
+	if a.TTY != nil {
+		return a.TTY
+	}
+	return vault.DevTTYPrompt{}
+}
+
+func (a *App) clipboard() vault.Clipboard {
+	if a.Clipboard != nil {
+		return a.Clipboard
+	}
+	return vault.SystemClipboard{}
 }
 
 var extraCmdBuilders []func(*App) *cobra.Command
@@ -180,6 +207,11 @@ func ExecuteArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Stdout: stdout,
 		Stderr: stderr,
 	}
+	return ExecuteArgsWithApp(app, args)
+}
+
+// ExecuteArgsWithApp runs the CLI using a preconfigured App (allowing test injection of keyring/TTY/clipboard).
+func ExecuteArgsWithApp(app *App, args []string) int {
 	root := NewRootCmd(app)
 	root.SetArgs(args)
 
@@ -189,15 +221,19 @@ func ExecuteArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	code := 2
+	silent := false
 	var ee *ExitError
 	if errors.As(err, &ee) {
 		code = ee.Code
+		silent = ee.Silent
 	}
 
-	jsonErr := app.JSONMode
-	if !jsonErr && slices.Contains(args, "--json") && !slices.Contains(args, "--compact") {
-		jsonErr = true
+	if !silent {
+		jsonErr := app.JSONMode
+		if !jsonErr && slices.Contains(args, "--json") && !slices.Contains(args, "--compact") {
+			jsonErr = true
+		}
+		WriteError(app.Stderr, jsonErr, code, err)
 	}
-	WriteError(stderr, jsonErr, code, err)
 	return code
 }

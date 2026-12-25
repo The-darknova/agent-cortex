@@ -1,0 +1,374 @@
+package vault
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/danny/agent-cortex/internal/store"
+)
+
+var keyPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// VaultPayload is the decrypted JSON structure inside vault.enc.
+type VaultPayload struct {
+	Version int                   `json:"version"`
+	Entries map[string]VaultEntry `json:"entries"`
+}
+
+// VaultEntry stores a single secret value and its metadata.
+type VaultEntry struct {
+	Value       string   `json:"value"`
+	Scope       string   `json:"scope"`
+	Description string   `json:"description"`
+	AllowedBins []string `json:"allowed_bins,omitempty"`
+	UpdatedAt   string   `json:"updated_at"`
+	DeviceID    string   `json:"device_id"`
+	DeletedAt   string   `json:"deleted_at,omitempty"`
+}
+
+// VaultEntrySummary contains non-secret metadata safe for listing.
+type VaultEntrySummary struct {
+	Key         string   `json:"key"`
+	Scope       string   `json:"scope"`
+	Description string   `json:"description"`
+	AllowedBins []string `json:"allowed_bins,omitempty"`
+	UpdatedAt   string   `json:"updated_at"`
+}
+
+// DotEnvPair represents a parsed key/value entry from a .env file.
+type DotEnvPair struct {
+	Key   string
+	Value string
+}
+
+// Vault holds the unlocked vault.enc state in memory only.
+type Vault struct {
+	path       string
+	deviceID   string
+	passphrase []byte
+	payload    *VaultPayload
+}
+
+// ValidateKey enforces SPEC.md §3.2 key format (`^[A-Za-z0-9_.-]+$`).
+func ValidateKey(key string) error {
+	if !keyPattern.MatchString(key) {
+		return fmt.Errorf("invalid secret key %q: must match ^[A-Za-z0-9_.-]+$", key)
+	}
+	return nil
+}
+
+// Open unlocks an existing vault.enc or initializes an in-memory vault when CreateIfMissing is true.
+func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
+	info, statErr := os.Stat(path)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat vault %q: %w", path, statErr)
+	}
+
+	exists := statErr == nil && !info.IsDir()
+	if !exists && !opts.CreateIfMissing {
+		return nil, fmt.Errorf("vault %q: %w", path, os.ErrNotExist)
+	}
+
+	if !exists {
+		createOpts := opts
+		createOpts.Creating = true
+		pw, _, err := ResolvePassphrase(createOpts)
+		if err != nil {
+			return nil, err
+		}
+		return &Vault{
+			path:       path,
+			deviceID:   deviceID,
+			passphrase: pw,
+			payload: &VaultPayload{
+				Version: 1,
+				Entries: make(map[string]VaultEntry),
+			},
+		}, nil
+	}
+
+	pw, fromTTY, err := ResolvePassphrase(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		clear(pw)
+		return nil, fmt.Errorf("read vault %q: %w", path, err)
+	}
+
+	plaintext, err := EnvelopeDecrypt(blob, pw)
+	if err != nil {
+		clear(pw)
+		if errors.Is(err, ErrDecryptFailed) {
+			return nil, fmt.Errorf("%w: %v", ErrAuthDenied, err)
+		}
+		return nil, err
+	}
+	defer clear(plaintext)
+
+	var payload VaultPayload
+	if err := json.Unmarshal(plaintext, &payload); err != nil {
+		clear(pw)
+		return nil, fmt.Errorf("decode vault payload: %w", err)
+	}
+	if payload.Version == 0 {
+		payload.Version = 1
+	}
+	if payload.Entries == nil {
+		payload.Entries = make(map[string]VaultEntry)
+	}
+
+	if fromTTY && opts.UnlockMethod == "os_keyring" && opts.Keyring != nil {
+		_ = opts.Keyring.Set(KeyringService, KeyringAccount, string(pw))
+	}
+
+	return &Vault{
+		path:       path,
+		deviceID:   deviceID,
+		passphrase: pw,
+		payload:    &payload,
+	}, nil
+}
+
+// Close zeroes all sensitive secret buffers in memory.
+func (v *Vault) Close() {
+	if v == nil {
+		return
+	}
+	if v.passphrase != nil {
+		clear(v.passphrase)
+		v.passphrase = nil
+	}
+	if v.payload != nil && v.payload.Entries != nil {
+		for k := range v.payload.Entries {
+			v.payload.Entries[k] = VaultEntry{}
+		}
+		clear(v.payload.Entries)
+		v.payload.Entries = nil
+	}
+}
+
+// Set creates or updates a secret entry in memory.
+func (v *Vault) Set(key, value, scope, desc string, allowedBins []string, hasScope, hasDesc, hasBins bool) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	existing, exists := v.payload.Entries[key]
+	entry := VaultEntry{
+		Value:     value,
+		UpdatedAt: store.NowUTC(),
+		DeviceID:  v.deviceID,
+		DeletedAt: "",
+	}
+	if exists {
+		entry.Scope = existing.Scope
+		entry.Description = existing.Description
+		entry.AllowedBins = append([]string(nil), existing.AllowedBins...)
+	} else {
+		entry.Scope = "global"
+	}
+	if hasScope {
+		if strings.TrimSpace(scope) == "" {
+			entry.Scope = "global"
+		} else {
+			entry.Scope = strings.TrimSpace(scope)
+		}
+	}
+	if hasDesc {
+		entry.Description = desc
+	}
+	if hasBins {
+		entry.AllowedBins = normalizeAllowedBins(allowedBins)
+	}
+	v.payload.Entries[key] = entry
+	return nil
+}
+
+// ImportPairs upserts parsed .env entries cleanly without discarding existing descriptions.
+func (v *Vault) ImportPairs(pairs []DotEnvPair, scope string, allowedBins []string, hasScope, hasBins bool) error {
+	for _, p := range pairs {
+		if err := v.Set(p.Key, p.Value, scope, "", allowedBins, hasScope, false, hasBins); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Get returns an active (non-deleted) entry for execution brokering.
+func (v *Vault) Get(key string) (VaultEntry, bool) {
+	if v == nil || v.payload == nil {
+		return VaultEntry{}, false
+	}
+	entry, ok := v.payload.Entries[key]
+	if !ok || entry.DeletedAt != "" {
+		return VaultEntry{}, false
+	}
+	return entry, true
+}
+
+// List returns non-deleted secret metadata sorted by key (never values).
+func (v *Vault) List(scopeFilter string) []VaultEntrySummary {
+	out := make([]VaultEntrySummary, 0, len(v.payload.Entries))
+	scopeFilter = strings.TrimSpace(scopeFilter)
+	for k, e := range v.payload.Entries {
+		if e.DeletedAt != "" {
+			continue
+		}
+		if scopeFilter != "" && e.Scope != scopeFilter {
+			continue
+		}
+		out = append(out, VaultEntrySummary{
+			Key:         k,
+			Scope:       e.Scope,
+			Description: e.Description,
+			AllowedBins: append([]string(nil), e.AllowedBins...),
+			UpdatedAt:   e.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// Delete soft-deletes a secret entry by writing a tombstone and clearing its value.
+func (v *Vault) Delete(key string) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	entry, ok := v.payload.Entries[key]
+	if !ok || entry.DeletedAt != "" {
+		return store.ErrNotFound
+	}
+	now := store.NowUTC()
+	entry.Value = ""
+	entry.DeletedAt = now
+	entry.UpdatedAt = now
+	entry.DeviceID = v.deviceID
+	v.payload.Entries[key] = entry
+	return nil
+}
+
+// Save encrypts the vault payload and writes it atomically with 0600 permissions.
+func (v *Vault) Save() error {
+	dir := filepath.Dir(v.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create vault dir %q: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod vault dir %q: %w", dir, err)
+	}
+
+	plaintext, err := json.Marshal(v.payload)
+	if err != nil {
+		return fmt.Errorf("marshal vault payload: %w", err)
+	}
+	defer clear(plaintext)
+
+	ciphertext, err := EnvelopeEncrypt(plaintext, v.passphrase)
+	if err != nil {
+		return err
+	}
+
+	return WriteFileAtomic(v.path, ciphertext, 0o600)
+}
+
+// WriteFileAtomic writes data to a temporary file in the same directory, fsyncs it,
+// sets mode, and atomically renames it over dst.
+func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file in %q: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	if err := tmpFile.Chmod(mode); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename %q -> %q: %w", tmpPath, dst, err)
+	}
+	_ = os.Chmod(dst, mode)
+	return nil
+}
+
+// ParseDotEnv parses a .env file strictly, rejecting ANY malformed line before returning.
+func ParseDotEnv(raw []byte) ([]DotEnvPair, error) {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	pairs := make([]DotEnvPair, 0, len(lines))
+
+	for idx, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
+			line = strings.TrimSpace(line[len("export"):])
+		}
+		k, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("line %d: missing '='", idx+1)
+		}
+		k = strings.TrimSpace(k)
+		if err := ValidateKey(k); err != nil {
+			return nil, fmt.Errorf("line %d: %w", idx+1, err)
+		}
+		val = unquoteEnvValue(strings.TrimSpace(val))
+		pairs = append(pairs, DotEnvPair{Key: k, Value: val})
+	}
+	return pairs, nil
+}
+
+func unquoteEnvValue(v string) string {
+	if len(v) >= 2 {
+		if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
+			return v[1 : len(v)-1]
+		}
+	}
+	return v
+}
+
+func normalizeAllowedBins(bins []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(bins))
+	for _, b := range bins {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if _, dup := seen[b]; dup {
+			continue
+		}
+		seen[b] = struct{}{}
+		out = append(out, b)
+	}
+	return out
+}

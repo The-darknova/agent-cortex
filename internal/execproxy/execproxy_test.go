@@ -1,0 +1,191 @@
+package execproxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/danny/agent-cortex/internal/vault"
+)
+
+func TestScrubWriterMultiEncodingAndChunkedBoundaries(t *testing.T) {
+	secret := "s3cr3t/val+1=?"
+	secrets := []SecretValue{{Key: "api_key", Value: []byte(secret)}}
+	encodings := []string{"raw", "base64", "hex", "url"}
+
+	rawBytes := []byte(secret)
+	qLower := lowercasePercentHex(url.QueryEscape(secret))
+	pLower := lowercasePercentHex(url.PathEscape(secret))
+
+	payload := strings.Join([]string{
+		"raw=" + secret,
+		"b64_std=" + base64.StdEncoding.EncodeToString(rawBytes),
+		"b64_rawstd=" + base64.RawStdEncoding.EncodeToString(rawBytes),
+		"b64_url=" + base64.URLEncoding.EncodeToString(rawBytes),
+		"b64_rawurl=" + base64.RawURLEncoding.EncodeToString(rawBytes),
+		"hex_low=" + hex.EncodeToString(rawBytes),
+		"hex_up=" + strings.ToUpper(hex.EncodeToString(rawBytes)),
+		"url_q=" + url.QueryEscape(secret),
+		"url_p=" + url.PathEscape(secret),
+		"url_q_low=" + qLower,
+		"url_p_low=" + pLower,
+	}, "\n")
+
+	var out bytes.Buffer
+	sw := NewScrubWriter(&out, secrets, encodings)
+	// Write 1 byte at a time to stress streaming boundary buffering!
+	for i := 0; i < len(payload); i++ {
+		if _, err := sw.Write([]byte{payload[i]}); err != nil {
+			t.Fatalf("Write byte %d: %v", i, err)
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	got := out.String()
+	forbidden := []string{
+		secret,
+		base64.StdEncoding.EncodeToString(rawBytes),
+		base64.RawStdEncoding.EncodeToString(rawBytes),
+		base64.URLEncoding.EncodeToString(rawBytes),
+		base64.RawURLEncoding.EncodeToString(rawBytes),
+		hex.EncodeToString(rawBytes),
+		strings.ToUpper(hex.EncodeToString(rawBytes)),
+		url.QueryEscape(secret),
+		url.PathEscape(secret),
+		qLower,
+		pLower,
+	}
+	for _, f := range forbidden {
+		if strings.Contains(got, f) {
+			t.Fatalf("scrubbed output leaked encoded secret %q:\n%s", f, got)
+		}
+	}
+	if strings.Count(got, "[REDACTED:api_key]") != 11 {
+		t.Fatalf("expected 11 redactions, got %d:\n%s", strings.Count(got, "[REDACTED:api_key]"), got)
+	}
+}
+
+func TestAllowedBinsCanonicalAndRelativeBypassBlocked(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	resolvedSh, usedPath, err := ResolveBinary("sh")
+	if err != nil || !usedPath {
+		t.Fatalf("ResolveBinary(sh) = (%q, %v, %v)", resolvedSh, usedPath, err)
+	}
+
+	// Bare allowed "sh" permits PATH "sh"
+	if err := CheckAllowedBins("sh", resolvedSh, true, []string{"sh"}); err != nil {
+		t.Fatalf("expected PATH sh to be allowed: %v", err)
+	}
+
+	// Create a fake ./sh in a temp dir and test relative/non-PATH execution
+	tmp := t.TempDir()
+	fakeSh := filepath.Join(tmp, "sh")
+	if err := os.WriteFile(fakeSh, []byte("#!/bin/sh\necho pwn\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	resolvedFake, usedFakePath, err := ResolveBinary(fakeSh)
+	if err != nil || usedFakePath {
+		t.Fatalf("ResolveBinary(fakeSh) = (%q, %v, %v)", resolvedFake, usedFakePath, err)
+	}
+	if err := CheckAllowedBins(fakeSh, resolvedFake, false, []string{"sh"}); err == nil {
+		t.Fatalf("expected /tmp/.../sh to be blocked when allowed_bins=[sh]")
+	}
+
+	// Even a symlink to real /bin/sh executed via ./sh (non-PATH) is blocked when allowed_bins=["sh"]
+	symSh := filepath.Join(tmp, "symsh")
+	if err := os.Symlink(shPath, symSh); err != nil {
+		t.Fatal(err)
+	}
+	resolvedSym, usedSymPath, err := ResolveBinary(symSh)
+	if err != nil || usedSymPath {
+		t.Fatalf("ResolveBinary(symSh) = (%q, %v, %v)", resolvedSym, usedSymPath, err)
+	}
+	if err := CheckAllowedBins("./symsh", resolvedSym, false, []string{"sh"}); err == nil {
+		t.Fatalf("expected ./symsh to be blocked when allowed_bins=[sh]")
+	}
+
+	// Explicit path in allowed_bins matches canonical symlink target
+	if err := CheckAllowedBins(symSh, resolvedSym, false, []string{shPath}); err != nil {
+		t.Fatalf("expected symlink resolving to %s to match allowed %s: %v", shPath, shPath, err)
+	}
+}
+
+func TestRunStripsCortexEnvAndPropagatesExitCodeAndFlushesOnNonZero(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("CORTEX_PASSPHRASE", "master-pw-must-not-leak")
+	t.Setenv("CORTEX_LLM_KEY", "llm-key-must-not-leak")
+
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+	v, err := vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{
+		UnlockMethod:    "passphrase",
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Set("my_secret", "top/secret+val", "global", "", []string{"sh"}, true, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	var stdout, stderr bytes.Buffer
+	code, err := Run(ctx, Options{
+		Cmd:            []string{"sh", "-c", `printf "env=%s|%s|%s\n" "$MY_SEC" "$CORTEX_PASSPHRASE" "$CORTEX_LLM_KEY"; printf "err=%s" "$MY_SEC" >&2; exit 42`},
+		EnvBindings:    []string{"MY_SEC={{secret:my_secret}}"},
+		ScrubEncodings: []string{"raw", "base64", "hex", "url"},
+		OpenVault: func() (*vault.Vault, error) {
+			return vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase"})
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run unexpected err: %v", err)
+	}
+	if code != 42 {
+		t.Fatalf("exit code = %d, want 42", code)
+	}
+	if strings.Contains(stdout.String(), "top/secret+val") || strings.Contains(stdout.String(), "master-pw") || strings.Contains(stdout.String(), "llm-key") {
+		t.Fatalf("stdout leaked secret or cortex env: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "env=[REDACTED:my_secret]||") {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+	if stderr.String() != "err=[REDACTED:my_secret]" {
+		t.Fatalf("stderr not flushed/scrubbed on non-zero exit: %q", stderr.String())
+	}
+
+	// Disallowed binary exits 3
+	var out2, err2 bytes.Buffer
+	code2, execErr := Run(ctx, Options{
+		Cmd:            []string{"env"},
+		EnvBindings:    []string{"MY_SEC={{secret:my_secret}}"},
+		ScrubEncodings: []string{"raw"},
+		OpenVault: func() (*vault.Vault, error) {
+			return vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase"})
+		},
+		Stdout: &out2,
+		Stderr: &err2,
+	})
+	var ee *ExecError
+	if code2 != 3 || !errors.As(execErr, &ee) || ee.Code != 3 {
+		t.Fatalf("expected exit 3 for disallowed binary, got code=%d err=%v", code2, execErr)
+	}
+}

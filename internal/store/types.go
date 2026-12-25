@@ -239,6 +239,7 @@ type IndexStats struct {
 	StagingTotal       int            `json:"staging_total"`
 	StagingUnprocessed int            `json:"staging_unprocessed"`
 	VaultExists        bool           `json:"vault_exists"`
+	VaultEntries       *int           `json:"vault_entries,omitempty"`
 	LastDigestAt       string         `json:"last_digest_at,omitempty"`
 	LastPullAt         string         `json:"last_pull_at,omitempty"`
 	DeviceID           string         `json:"device_id"`
