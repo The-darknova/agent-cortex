@@ -3,8 +3,8 @@ package cli
 import (
 	"fmt"
 
-	"github.com/danny/agent-cortex/internal/config"
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/spf13/cobra"
 )
 

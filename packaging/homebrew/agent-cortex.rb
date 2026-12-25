@@ -1,7 +1,7 @@
 class AgentCortex < Formula
   desc "Local-first shared knowledge factory, zero-exposure secrets broker, and multi-PC sync CLI for AI agents"
-  homepage "https://github.com/danny/agent-cortex"
-  url "https://github.com/danny/agent-cortex/archive/refs/tags/v0.1.0.tar.gz"
+  homepage "https://github.com/The-darknova/agent-cortex"
+  url "https://github.com/The-darknova/agent-cortex/archive/refs/tags/v0.1.0.tar.gz"
   # Replace with the release tarball checksum before publishing to a Homebrew tap.
   sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
   license "MIT"
@@ -12,9 +12,9 @@ class AgentCortex < Formula
     ENV["CGO_ENABLED"] = "0"
     ldflags = %W[
       -s -w
-      -X github.com/danny/agent-cortex/internal/cli.Version=#{version}
-      -X github.com/danny/agent-cortex/internal/cli.Commit=homebrew
-      -X github.com/danny/agent-cortex/internal/cli.BuildDate=release
+      -X github.com/The-darknova/agent-cortex/internal/cli.Version=#{version}
+      -X github.com/The-darknova/agent-cortex/internal/cli.Commit=homebrew
+      -X github.com/The-darknova/agent-cortex/internal/cli.BuildDate=release
     ]
     system "go", "build", *std_go_args(output: bin/"cortex", ldflags: ldflags), "./cmd/cortex"
     pkgshare.install "skills/SKILL.md"

@@ -3,7 +3,7 @@ package sync
 import (
 	"sort"
 
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 // LWWWins reports whether the candidate record wins over the incumbent record

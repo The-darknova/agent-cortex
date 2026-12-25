@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/danny/agent-cortex/internal/pipeline"
+	"github.com/The-darknova/agent-cortex/internal/pipeline"
 	"github.com/spf13/cobra"
 )
 

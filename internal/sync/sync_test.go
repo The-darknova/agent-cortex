@@ -19,9 +19,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/danny/agent-cortex/internal/config"
-	"github.com/danny/agent-cortex/internal/store"
-	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/The-darknova/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/vault"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )

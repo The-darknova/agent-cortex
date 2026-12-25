@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/danny/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/config"
 )
 
 // WorkerClient sends deduplicated staging chunks to an LLM worker and returns structured consolidation items.

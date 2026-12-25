@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/danny/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/spf13/cobra"
 )
 

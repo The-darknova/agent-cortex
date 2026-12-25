@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/danny/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/config"
 )
 
 const cronTag = "# agent-cortex-digest"

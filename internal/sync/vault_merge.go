@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/The-darknova/agent-cortex/internal/vault"
 )
 
 // SHA256Hex returns the lowercase hex SHA-256 digest of data.

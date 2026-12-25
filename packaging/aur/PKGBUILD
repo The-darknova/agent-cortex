@@ -3,7 +3,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Local-first shared knowledge factory, zero-exposure secrets broker, and multi-PC sync CLI for AI agents"
 arch=('x86_64' 'aarch64')
-url="https://github.com/danny/agent-cortex"
+url="https://github.com/The-darknova/agent-cortex"
 license=('MIT')
 makedepends=('go')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
@@ -12,7 +12,7 @@ sha256sums=('SKIP')
 build() {
   cd "${pkgname}-${pkgver}"
   export CGO_ENABLED=0
-  local ldflags="-s -w -X github.com/danny/agent-cortex/internal/cli.Version=${pkgver} -X github.com/danny/agent-cortex/internal/cli.Commit=aur -X github.com/danny/agent-cortex/internal/cli.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local ldflags="-s -w -X github.com/The-darknova/agent-cortex/internal/cli.Version=${pkgver} -X github.com/The-darknova/agent-cortex/internal/cli.Commit=aur -X github.com/The-darknova/agent-cortex/internal/cli.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   mkdir -p bin completions
   go build -trimpath -ldflags="${ldflags}" -o bin/cortex ./cmd/cortex
   ./bin/cortex completion bash > completions/cortex.bash
@@ -28,6 +28,7 @@ check() {
 package() {
   cd "${pkgname}-${pkgver}"
   install -Dm755 bin/cortex "${pkgdir}/usr/bin/cortex"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 skills/SKILL.md "${pkgdir}/usr/share/doc/${pkgname}/SKILL.md"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 completions/cortex.bash "${pkgdir}/usr/share/bash-completion/completions/cortex"

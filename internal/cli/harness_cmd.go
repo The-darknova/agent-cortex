@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/danny/agent-cortex/internal/harness"
+	"github.com/The-darknova/agent-cortex/internal/harness"
 	"github.com/spf13/cobra"
 )
 

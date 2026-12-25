@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/danny/agent-cortex/internal/pipeline"
+	"github.com/The-darknova/agent-cortex/internal/pipeline"
 )
 
 type cliFakeRunner struct {

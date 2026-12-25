@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/danny/agent-cortex/internal/store"
-	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/The-darknova/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
 )
 

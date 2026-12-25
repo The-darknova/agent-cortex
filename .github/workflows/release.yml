@@ -56,7 +56,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME:-dev}"
           COMMIT="$(git rev-parse --short HEAD)"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w -X github.com/danny/agent-cortex/internal/cli.Version=${VERSION} -X github.com/danny/agent-cortex/internal/cli.Commit=${COMMIT} -X github.com/danny/agent-cortex/internal/cli.BuildDate=${DATE}"
+          LDFLAGS="-s -w -X github.com/The-darknova/agent-cortex/internal/cli.Version=${VERSION} -X github.com/The-darknova/agent-cortex/internal/cli.Commit=${COMMIT} -X github.com/The-darknova/agent-cortex/internal/cli.BuildDate=${DATE}"
 
           mkdir -p dist/pkg/completions
           CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/host-cortex ./cmd/cortex
@@ -67,10 +67,11 @@ jobs:
           CGO_ENABLED=0 GOOS="${GOOS_TARGET}" GOARCH="${GOARCH_TARGET}" \
             go build -trimpath -ldflags="${LDFLAGS}" -o dist/pkg/cortex ./cmd/cortex
           cp README.md dist/pkg/README.md
+          cp LICENSE dist/pkg/LICENSE
           cp skills/SKILL.md dist/pkg/SKILL.md
 
           ARCHIVE="agent-cortex_${VERSION}_${GOOS_TARGET}_${GOARCH_TARGET}.tar.gz"
-          tar -C dist/pkg -czf "dist/${ARCHIVE}" cortex README.md SKILL.md completions
+          tar -C dist/pkg -czf "dist/${ARCHIVE}" cortex LICENSE README.md SKILL.md completions
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4

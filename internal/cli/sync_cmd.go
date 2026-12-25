@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/danny/agent-cortex/internal/pipeline"
-	cortexsync "github.com/danny/agent-cortex/internal/sync"
-	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/The-darknova/agent-cortex/internal/pipeline"
+	cortexsync "github.com/The-darknova/agent-cortex/internal/sync"
+	"github.com/The-darknova/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
 )
 

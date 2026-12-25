@@ -1,4 +1,4 @@
-module github.com/danny/agent-cortex
+module github.com/The-darknova/agent-cortex
 
 go 1.26.0
 

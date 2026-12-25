@@ -9,7 +9,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 // ReviewResult reports counts of review actions taken.

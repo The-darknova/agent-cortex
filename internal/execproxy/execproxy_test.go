@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/danny/agent-cortex/internal/vault"
+	"github.com/The-darknova/agent-cortex/internal/vault"
 )
 
 func TestScrubWriterMultiEncodingAndChunkedBoundaries(t *testing.T) {

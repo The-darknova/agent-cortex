@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/danny/agent-cortex/internal/config"
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 // S3Backend implements SyncBackend via pure-Go HTTP + AWS Signature V4 (S3/R2/MinIO).

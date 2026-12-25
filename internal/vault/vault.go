@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)

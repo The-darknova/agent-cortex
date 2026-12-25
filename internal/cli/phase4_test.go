@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	cortexsync "github.com/danny/agent-cortex/internal/sync"
+	cortexsync "github.com/The-darknova/agent-cortex/internal/sync"
 )
 
 func TestPhase4SyncCLIAndAutoSyncOnDigest(t *testing.T) {

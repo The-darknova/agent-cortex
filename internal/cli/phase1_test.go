@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/danny/agent-cortex/internal/store"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 func writeTestConfig(t *testing.T, dir, outputDefault string) string {

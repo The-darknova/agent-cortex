@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/danny/agent-cortex/internal/cli"
+	"github.com/The-darknova/agent-cortex/internal/cli"
 )
 
 func main() {
