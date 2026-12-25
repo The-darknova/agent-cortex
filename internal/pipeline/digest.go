@@ -203,12 +203,25 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			return err
 		}
 
+		targetName := name
+		if existing != nil {
+			targetName = existing.Entity.CanonicalName
+		}
+
 		conflict := false
 		if existing != nil && existing.Entity.Source == "user_direct" {
-			for k, v := range cand.Attributes {
-				if cur, ok := existing.Entity.Attributes[k]; ok && cur != v {
-					conflict = true
-					break
+			if ct := strings.TrimSpace(cand.Type); ct != "" && ct != existing.Entity.Type {
+				conflict = true
+			}
+			if csTrim := strings.TrimSpace(cand.Summary); csTrim != "" && csTrim != strings.TrimSpace(existing.Entity.Summary) {
+				conflict = true
+			}
+			if !conflict {
+				for k, v := range cand.Attributes {
+					if cur, ok := existing.Entity.Attributes[k]; ok && cur != v {
+						conflict = true
+						break
+					}
 				}
 			}
 		}
@@ -216,17 +229,19 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		if conflict || cand.Confidence < threshold {
 			res.PendingQueued++
 			if dryRun {
-				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", name, cand.Confidence, conflict))
+				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", targetName, cand.Confidence, conflict))
 				continue
 			}
-			rawJSON, err := json.Marshal(cand)
+			queued := cand
+			queued.CanonicalName = targetName
+			rawJSON, err := json.Marshal(queued)
 			if err != nil {
 				return err
 			}
 			conf := cand.Confidence
 			if _, err := cs.AddRule(ctx, store.AddRuleInput{
 				Category:   "entity_review",
-				Title:      name,
+				Title:      targetName,
 				Content:    string(rawJSON),
 				Scope:      "global",
 				Confidence: &conf,
@@ -240,7 +255,23 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 
 		res.EntitiesMerged++
 		if dryRun {
-			res.Plan = append(res.Plan, fmt.Sprintf("merge entity: %s (conf=%.2f)", name, cand.Confidence))
+			res.Plan = append(res.Plan, fmt.Sprintf("merge entity: %s (conf=%.2f)", targetName, cand.Confidence))
+			continue
+		}
+		if existing != nil && existing.Entity.Source == "user_direct" {
+			// Preserve user_direct source, summary, type, and confidence; only add non-conflicting attrs/aliases.
+			conf := existing.Entity.Confidence
+			if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+				CanonicalName: targetName,
+				Type:          existing.Entity.Type,
+				Summary:       nil,
+				Attributes:    cand.Attributes,
+				Aliases:       cand.Aliases,
+				Confidence:    &conf,
+				Source:        "user_direct",
+			}); err != nil {
+				return err
+			}
 			continue
 		}
 		var sumPtr *string
@@ -250,7 +281,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		}
 		conf := cand.Confidence
 		if _, err := cs.SetEntity(ctx, store.SetEntityInput{
-			CanonicalName: name,
+			CanonicalName: targetName,
 			Type:          cand.Type,
 			Summary:       sumPtr,
 			Attributes:    cand.Attributes,
@@ -402,6 +433,10 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 	}
 
 	conflict := existing != nil && existing.Source == "user_direct" && strings.TrimSpace(existing.Content) != content
+	if existing != nil && existing.Source == "user_direct" && !conflict {
+		// Identical user_direct rule already active; do not duplicate or overwrite.
+		return nil
+	}
 	if conflict || rc.Confidence < threshold {
 		res.PendingQueued++
 		if dryRun {

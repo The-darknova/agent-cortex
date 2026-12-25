@@ -14,11 +14,11 @@ import (
 )
 
 type ingestJSONLine struct {
-	TurnIndex *int   `json:"turn_index"`
-	Role      string `json:"role"`
-	Content   string `json:"content"`
-	ToolName  string `json:"tool_name"`
-	ExitCode  *int   `json:"exit_code"`
+	TurnIndex *int    `json:"turn_index"`
+	Role      string  `json:"role"`
+	Content   *string `json:"content"`
+	ToolName  string  `json:"tool_name"`
+	ExitCode  *int    `json:"exit_code"`
 }
 
 func newIngestCmd(app *App) *cobra.Command {
@@ -150,8 +150,9 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		return nil, nil
 	}
 
-	// If --stdin is plain text (first non-empty line is not a JSON object), ingest as a single chunk.
-	if isStdin && !looksLikeJSONObject(lines[0]) {
+	// If --stdin is plain text or a raw JSON payload without a structured "content" field,
+	// ingest the whole stdin payload as a single chunk using the CLI flags.
+	if isStdin && !isStructuredTurnLine(lines[0]) {
 		return []store.ChunkInput{{
 			Role:     defaultRole,
 			Content:  string(trimmed),
@@ -175,6 +176,25 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 			return nil, fmt.Errorf("invalid JSONL at line %d: %w", i+1, err)
 		}
 
+		// A JSON object line lacking an explicit "content" field is treated as raw plain-text content.
+		if obj.Content == nil {
+			if isStdin && i == 0 {
+				return []store.ChunkInput{{
+					Role:     defaultRole,
+					Content:  string(trimmed),
+					ToolName: defaultTool,
+					ExitCode: defaultExit,
+				}}, nil
+			}
+			inputs = append(inputs, store.ChunkInput{
+				Role:     defaultRole,
+				Content:  line,
+				ToolName: defaultTool,
+				ExitCode: defaultExit,
+			})
+			continue
+		}
+
 		turnIdx := 0
 		if obj.TurnIndex != nil {
 			turnIdx = *obj.TurnIndex
@@ -194,7 +214,7 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		inputs = append(inputs, store.ChunkInput{
 			TurnIndex: turnIdx,
 			Role:      role,
-			Content:   obj.Content,
+			Content:   *obj.Content,
 			ToolName:  tool,
 			ExitCode:  ec,
 		})
@@ -202,10 +222,10 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 	return inputs, nil
 }
 
-func looksLikeJSONObject(line string) bool {
+func isStructuredTurnLine(line string) bool {
 	if !strings.HasPrefix(line, "{") {
 		return false
 	}
-	var m map[string]any
-	return json.Unmarshal([]byte(line), &m) == nil
+	var obj ingestJSONLine
+	return json.Unmarshal([]byte(line), &obj) == nil && obj.Content != nil
 }

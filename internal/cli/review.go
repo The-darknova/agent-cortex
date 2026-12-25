@@ -109,12 +109,13 @@ func newReviewCmd(app *App) *cobra.Command {
 				return err
 			}
 
-			res, err := pipeline.RunInteractiveReview(cmd.Context(), cs, app.Stdin, app.Stdout)
+			if app.JSONMode {
+				return NewExitError(2, "interactive review does not support --json; use --list, --approve, --edit, or --reject")
+			}
+
+			res, err := pipeline.RunInteractiveReview(cmd.Context(), cs, app.Stdin, app.Stderr)
 			if err != nil {
 				return WrapExitError(1, err)
-			}
-			if app.JSONMode {
-				return WriteJSON(app.Stdout, res)
 			}
 			_, err = fmt.Fprintf(app.Stdout, "pending=%d approved=%d edited=%d rejected=%d skipped=%d\n",
 				res.Pending, res.Approved, res.Edited, res.Rejected, res.Skipped)

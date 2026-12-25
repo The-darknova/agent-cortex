@@ -353,6 +353,112 @@ func TestInteractiveReviewFlow(t *testing.T) {
 	}
 }
 
+func TestUserDirectPreservationAliasMatchAndRuleNoDuplicate(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Core.DataDir = dataDir
+	cfg.Pipeline.AutoMergeConfidence = 0.85
+	cfg.Sync.Backend = "none"
+
+	cs, err := store.OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	ss, err := store.OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Seed user_direct entity jena with alias 10.45.0.21 and user_direct rule
+	sum := "Authoritative homelab GPU host"
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+		CanonicalName: "jena",
+		Type:          "host",
+		Summary:       &sum,
+		Attributes:    map[string]string{"os": "arch"},
+		Aliases:       []string{"10.45.0.21"},
+		Source:        "user_direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.AddRule(ctx, store.AddRuleInput{
+		Category: "constraint",
+		Title:    "No em-dashes",
+		Content:  "Never use em-dashes.",
+		Scope:    "global",
+		Source:   "user_direct",
+		Status:   "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ss.IngestChunks(ctx, "s1", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "check jena 10.45.0.21"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Alias-matched candidate proposing differing summary/type must queue entity_review (no duplicate entity, no overwrite)
+	//    AND identical user_direct rule must NOT duplicate.
+	w1 := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				{CanonicalName: "10.45.0.21", Type: "vm", Summary: "Overwritten VM summary", Confidence: 0.99},
+			},
+			RulesUpsert: []RuleCandidate{
+				{Category: "constraint", Title: "No em-dashes", Content: "Never use em-dashes.", Scope: "global", Confidence: 0.99},
+			},
+		},
+	}
+	res1, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: w1})
+	if err != nil {
+		t.Fatalf("RunDigest 1: %v", err)
+	}
+	if res1.PendingQueued != 1 || res1.RulesMerged != 0 {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	ents, _ := cs.ListEntities(ctx, "")
+	if len(ents) != 1 || ents[0].CanonicalName != "jena" || ents[0].Source != "user_direct" || ents[0].Summary != sum || ents[0].Type != "host" {
+		t.Fatalf("user_direct entity mutated or duplicated: %+v", ents)
+	}
+	rules, _ := cs.ListRules(ctx, "", "all")
+	if len(rules) != 1 {
+		t.Fatalf("expected exactly 1 rule (no duplicate), got %d: %+v", len(rules), rules)
+	}
+
+	// 2. Alias-matched candidate with non-conflicting new attribute & alias (and matching/empty summary/type)
+	//    merges into jena while preserving source="user_direct".
+	if _, err := ss.IngestChunks(ctx, "s2", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "jena has 64GB RAM"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w2 := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				{CanonicalName: "10.45.0.21", Type: "host", Summary: sum, Attributes: map[string]string{"ram": "64GB"}, Aliases: []string{"jena.local"}, Confidence: 0.95},
+			},
+		},
+	}
+	res2, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: w2})
+	if err != nil {
+		t.Fatalf("RunDigest 2: %v", err)
+	}
+	if res2.EntitiesMerged != 1 {
+		t.Fatalf("expected EntitiesMerged=1, got %+v", res2)
+	}
+	ents2, _ := cs.ListEntities(ctx, "")
+	if len(ents2) != 1 || ents2[0].Source != "user_direct" || ents2[0].Attributes["ram"] != "64GB" || ents2[0].Attributes["os"] != "arch" {
+		t.Fatalf("non-conflicting merge broke user_direct entity: %+v", ents2)
+	}
+	if gotAlias, err := cs.GetEntity(ctx, "jena.local"); err != nil || gotAlias.Entity.CanonicalName != "jena" {
+		t.Fatalf("new alias jena.local not attached to jena: (%+v, %v)", gotAlias, err)
+	}
+}
+
 type fakeCmdRunner struct {
 	calls   []string
 	crontab string

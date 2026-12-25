@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/danny/agent-cortex/internal/store"
 )
@@ -319,7 +320,8 @@ func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// ParseDotEnv parses a .env file strictly, rejecting ANY malformed line before returning.
+// ParseDotEnv parses a .env file strictly, rejecting ANY malformed line, unclosed quote,
+// trailing non-comment garbage, or empty secret value before returning.
 func ParseDotEnv(raw []byte) ([]DotEnvPair, error) {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	lines := strings.Split(text, "\n")
@@ -333,7 +335,7 @@ func ParseDotEnv(raw []byte) ([]DotEnvPair, error) {
 		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
 			line = strings.TrimSpace(line[len("export"):])
 		}
-		k, val, ok := strings.Cut(line, "=")
+		k, rawVal, ok := strings.Cut(line, "=")
 		if !ok {
 			return nil, fmt.Errorf("line %d: missing '='", idx+1)
 		}
@@ -341,19 +343,62 @@ func ParseDotEnv(raw []byte) ([]DotEnvPair, error) {
 		if err := ValidateKey(k); err != nil {
 			return nil, fmt.Errorf("line %d: %w", idx+1, err)
 		}
-		val = unquoteEnvValue(strings.TrimSpace(val))
+		val, err := parseDotEnvValue(rawVal)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", idx+1, err)
+		}
+		if val == "" {
+			return nil, fmt.Errorf("line %d: secret value for %q must not be empty", idx+1, k)
+		}
 		pairs = append(pairs, DotEnvPair{Key: k, Value: val})
 	}
 	return pairs, nil
 }
 
-func unquoteEnvValue(v string) string {
-	if len(v) >= 2 {
-		if (v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'') {
-			return v[1 : len(v)-1]
+func parseDotEnvValue(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if v[0] == '"' || v[0] == '\'' {
+		quote := v[0]
+		var b strings.Builder
+		closed := false
+		closeIdx := -1
+		for i := 1; i < len(v); i++ {
+			if quote == '"' && v[i] == '\\' && i+1 < len(v) {
+				next := v[i+1]
+				if next == '"' || next == '\\' {
+					b.WriteByte(next)
+					i++
+					continue
+				}
+			}
+			if v[i] == quote {
+				closed = true
+				closeIdx = i
+				break
+			}
+			b.WriteByte(v[i])
+		}
+		if !closed {
+			return "", fmt.Errorf("unclosed %c quote", quote)
+		}
+		rest := strings.TrimSpace(v[closeIdx+1:])
+		if rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", fmt.Errorf("unexpected trailing characters after closing quote: %q", rest)
+		}
+		return b.String(), nil
+	}
+
+	// Unquoted value: strip inline comment (# preceded by whitespace or at start).
+	for i := 0; i < len(v); i++ {
+		if v[i] == '#' && (i == 0 || unicode.IsSpace(rune(v[i-1]))) {
+			v = v[:i]
+			break
 		}
 	}
-	return v
+	return strings.TrimSpace(v), nil
 }
 
 func normalizeAllowedBins(bins []string) []string {

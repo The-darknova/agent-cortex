@@ -185,13 +185,31 @@ func TestVaultCRUDDotEnvAndTombstone(t *testing.T) {
 	if _, err := ParseDotEnv([]byte("BAD KEY=123\n")); err == nil {
 		t.Fatal("expected ParseDotEnv error on invalid key")
 	}
+	for _, bad := range []string{
+		"EMPTY_KEY=\n",
+		"EMPTY_QUOTED=\"\"\n",
+		"EMPTY_SINGLE=''\n",
+		"UNCLOSED=\"abc\n",
+		"TRAILING=\"abc\" garbage\n",
+		"ONLY_COMMENT=# comment\n",
+	} {
+		if _, err := ParseDotEnv([]byte(bad)); err == nil {
+			t.Fatalf("expected ParseDotEnv error for %q", bad)
+		}
+	}
 
-	pairs, err := ParseDotEnv([]byte("# comment\n\nexport API_KEY=\"val with spaces\"\nPLAIN='s1'\ngh_token=ghp_updated\n"))
+	pairs, err := ParseDotEnv([]byte("# comment\n\nexport API_KEY=\"val # keep\" # inline comment\nPLAIN='s#1' # tail\nUNQUOTED=abc123 # inline\n"))
 	if err != nil {
 		t.Fatalf("ParseDotEnv valid: %v", err)
 	}
-	if len(pairs) != 3 || pairs[0].Key != "API_KEY" || pairs[0].Value != "val with spaces" {
+	if len(pairs) != 3 || pairs[0].Key != "API_KEY" || pairs[0].Value != "val # keep" || pairs[1].Value != "s#1" || pairs[2].Value != "abc123" {
 		t.Fatalf("unexpected parsed pairs: %+v", pairs)
+	}
+
+	// Verify existing gh_token + new pairs import cleanly
+	pairs, err = ParseDotEnv([]byte("# comment\n\nexport API_KEY=\"val with spaces\"\nPLAIN='s1'\ngh_token=ghp_updated\n"))
+	if err != nil {
+		t.Fatalf("ParseDotEnv valid 2: %v", err)
 	}
 
 	v2, err := Open(vaultPath, "DEV1", PassphraseOptions{UnlockMethod: "passphrase"})

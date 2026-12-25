@@ -1,0 +1,2 @@
+# Add to ~/.codex/config.toml to forward turn notifications to agent-cortex:
+notify = ["~/.config/cortex/hooks/codex/cortex-codex-hook.sh"]

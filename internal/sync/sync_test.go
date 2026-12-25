@@ -305,8 +305,18 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 			sql := strings.TrimSpace(item.Stmt.SQL)
 			args := item.Stmt.Args
 			var rows [][]hranaValue
+			var stmtErr string
 			switch {
+			case sql == "BEGIN" || sql == "COMMIT":
 			case strings.HasPrefix(sql, "CREATE TABLE"):
+			case sql == "DELETE FROM relations":
+				m.relations = map[string][]hranaValue{}
+			case sql == "DELETE FROM entity_aliases":
+				m.aliases = map[string][]hranaValue{}
+			case sql == "DELETE FROM entities":
+				m.entities = map[string][]hranaValue{}
+			case sql == "DELETE FROM rules":
+				m.rules = map[string][]hranaValue{}
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = valStr(args[0])
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
@@ -326,7 +336,17 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 					rows = [][]hranaValue{{textVal(v)}}
 				}
 			case strings.Contains(sql, "INSERT INTO entities"):
-				m.entities[valStr(args[0])] = append([]hranaValue(nil), args...)
+				id := valStr(args[0])
+				cname := valStr(args[1])
+				for eid, erow := range m.entities {
+					if eid != id && valStr(erow[1]) == cname {
+						stmtErr = "UNIQUE constraint failed: entities.canonical_name"
+						break
+					}
+				}
+				if stmtErr == "" {
+					m.entities[id] = append([]hranaValue(nil), args...)
+				}
 			case strings.Contains(sql, "FROM entities"):
 				for _, r := range m.entities {
 					rows = append(rows, r)
@@ -349,6 +369,15 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 				for _, r := range m.rules {
 					rows = append(rows, r)
 				}
+			}
+			if stmtErr != "" {
+				results = append(results, hranaRespItem{
+					Type: "error",
+					Error: &struct {
+						Message string `json:"message"`
+					}{Message: stmtErr},
+				})
+				continue
 			}
 			results = append(results, hranaRespItem{
 				Type: "ok",
@@ -549,5 +578,88 @@ func TestTwoPCSyncAcrossSSH_S3_AndTursoWithCiphertextVaultMerge(t *testing.T) {
 				tursoMem.mu.Unlock()
 			}
 		})
+	}
+}
+
+func TestTursoPlaintextPushCanonicalNameCollision(t *testing.T) {
+	ctx := context.Background()
+	tursoMem, tursoSrv := newMemTursoServer()
+	defer tursoSrv.Close()
+
+	cfgA := config.DefaultConfig()
+	cfgA.Core.DataDir = t.TempDir()
+	cfgA.Sync.Backend = "turso"
+	cfgA.Sync.EncryptRemoteDB = false
+	cfgA.Sync.TursoURL = tursoSrv.URL
+
+	cfgB := config.DefaultConfig()
+	cfgB.Core.DataDir = t.TempDir()
+	cfgB.Sync.Backend = "turso"
+	cfgB.Sync.EncryptRemoteDB = false
+	cfgB.Sync.TursoURL = tursoSrv.URL
+
+	csA, err := store.OpenCortex(cfgA.Core.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = csA.Close() }()
+	csB, err := store.OpenCortex(cfgB.Core.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = csB.Close() }()
+
+	// PC A creates older entity "shared-host"
+	t1 := "2026-01-01T10:00:00.000000Z"
+	t2 := "2026-01-01T12:00:00.000000Z"
+	if err := csA.ApplyMergedSnapshot(ctx, &store.MergedSnapshotData{
+		Entities: []store.Entity{{
+			ID: "E_OLD", CanonicalName: "shared-host", Type: "host", Summary: "old summary",
+			Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: csA.DeviceID(),
+			CreatedAt: t1, UpdatedAt: t1,
+		}},
+		Aliases: []store.EntityAlias{{Alias: "10.0.0.99", EntityID: "E_OLD", UpdatedAt: t1, DeviceID: csA.DeviceID()}},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// PC B creates newer entity "shared-host" under a distinct ID
+	if err := csB.ApplyMergedSnapshot(ctx, &store.MergedSnapshotData{
+		Entities: []store.Entity{{
+			ID: "E_NEW", CanonicalName: "shared-host", Type: "host", Summary: "new summary",
+			Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: csB.DeviceID(),
+			CreatedAt: t2, UpdatedAt: t2,
+		}},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrA := NewManager(cfgA, csA, NewTursoBackend(cfgA.Sync, nil), nil)
+	mgrB := NewManager(cfgB, csB, NewTursoBackend(cfgB.Sync, nil), nil)
+
+	if _, err := mgrA.Push(ctx); err != nil {
+		t.Fatalf("mgrA.Push: %v", err)
+	}
+	if _, err := mgrB.Push(ctx); err != nil {
+		t.Fatalf("mgrB.Push (with canonical_name collision): %v", err)
+	}
+	if _, err := mgrA.Pull(ctx); err != nil {
+		t.Fatalf("mgrA.Pull: %v", err)
+	}
+
+	// Stale E_OLD must not remain in Turso entities
+	tursoMem.mu.Lock()
+	entCount := len(tursoMem.entities)
+	_, hasOld := tursoMem.entities["E_OLD"]
+	_, hasNew := tursoMem.entities["E_NEW"]
+	tursoMem.mu.Unlock()
+	if entCount != 1 || hasOld || !hasNew {
+		t.Fatalf("unexpected remote Turso entities: count=%d hasOld=%v hasNew=%v", entCount, hasOld, hasNew)
+	}
+
+	// PC A should resolve alias 10.0.0.99 -> E_NEW ("new summary")
+	got, err := csA.GetEntity(ctx, "10.0.0.99")
+	if err != nil || got.Entity.ID != "E_NEW" || got.Entity.Summary != "new summary" {
+		t.Fatalf("PC A converged entity = (%+v, %v)", got, err)
 	}
 }

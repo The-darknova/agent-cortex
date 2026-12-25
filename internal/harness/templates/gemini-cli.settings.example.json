@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.config/cortex/hooks/gemini-cli/cortex-gemini-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

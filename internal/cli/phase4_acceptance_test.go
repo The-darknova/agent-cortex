@@ -268,8 +268,17 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 			sql := strings.TrimSpace(item.Stmt.SQL)
 			args := item.Stmt.Args
 			var rows [][]accHranaValue
+			var stmtErr string
 			switch {
-			case strings.HasPrefix(sql, "CREATE TABLE"):
+			case strings.HasPrefix(sql, "CREATE TABLE"), sql == "BEGIN", sql == "COMMIT", sql == "ROLLBACK":
+			case sql == "DELETE FROM entities":
+				m.entities = make(map[string][]accHranaValue)
+			case sql == "DELETE FROM entity_aliases":
+				m.aliases = make(map[string][]accHranaValue)
+			case sql == "DELETE FROM relations":
+				m.relations = make(map[string][]accHranaValue)
+			case sql == "DELETE FROM rules":
+				m.rules = make(map[string][]accHranaValue)
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = accValStr(args[0])
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
@@ -289,7 +298,17 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 					rows = [][]accHranaValue{{{Type: "text", Value: v}}}
 				}
 			case strings.Contains(sql, "INSERT INTO entities"):
-				m.entities[accValStr(args[0])] = append([]accHranaValue(nil), args...)
+				id := accValStr(args[0])
+				cname := accValStr(args[1])
+				for existingID, existingRow := range m.entities {
+					if existingID != id && accValStr(existingRow[1]) == cname {
+						stmtErr = fmt.Sprintf("UNIQUE constraint failed: entities.canonical_name (%s)", cname)
+						break
+					}
+				}
+				if stmtErr == "" {
+					m.entities[id] = append([]accHranaValue(nil), args...)
+				}
 			case strings.Contains(sql, "FROM entities"):
 				for _, r := range m.entities {
 					rows = append(rows, r)
@@ -312,6 +331,16 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 				for _, r := range m.rules {
 					rows = append(rows, r)
 				}
+			}
+
+			if stmtErr != "" {
+				results = append(results, map[string]any{
+					"type": "error",
+					"error": map[string]any{
+						"message": stmtErr,
+					},
+				})
+				continue
 			}
 
 			results = append(results, map[string]any{
@@ -694,6 +723,160 @@ turso_auth_token_env = "CORTEX_TURSO_TOKEN"
 				}
 				tursoMem.mu.Unlock()
 			})
+		}
+	})
+
+	t.Run("TursoPlaintextCanonicalNameCollisionPushAndPull", func(t *testing.T) {
+		const tursoTok = "turso-collision-tok"
+		tursoMem, tursoSrv := startAcceptanceTursoServer(t, tursoTok)
+		defer func() { _ = tursoMem }()
+
+		makeCfg := func(h *acceptanceHarness) {
+			writeConfigFile(t, h, fmt.Sprintf(`[core]
+data_dir = %q
+output_default = "compact"
+
+[sync]
+backend = "turso"
+auto_sync_on_digest = false
+encrypt_remote_db = false
+turso_url = %q
+turso_auth_token_env = "CORTEX_TURSO_TOKEN"
+`, h.dataDir, tursoSrv.URL))
+		}
+
+		pcA := newAcceptanceHarness(t, cortexBin)
+		pcB := newAcceptanceHarness(t, cortexBin)
+		makeCfg(pcA)
+		makeCfg(pcB)
+		if r := pcA.run("", "init"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+		if r := pcB.run("", "init"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+
+		env := []string{"CORTEX_TURSO_TOKEN=" + tursoTok}
+
+		// PC A creates colliding-box (older) with alias 10.1.1.1.
+		if r := pcA.runWith("", env, "", "entity", "set", "colliding-box", "--type", "host", "--summary", "from A older", "--alias", "10.1.1.1"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+		time.Sleep(20 * time.Millisecond)
+		// PC B creates colliding-box (newer, different ULID) with alias 10.2.2.2.
+		if r := pcB.runWith("", env, "", "entity", "set", "colliding-box", "--type", "host", "--summary", "from B newer", "--alias", "10.2.2.2"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+
+		// A pushes, then B pushes (pulls A, resolves canonical_name collision, deletes loser row in Turso without UNIQUE violation), then A pulls.
+		if r := pcA.runWith("", env, "", "sync", "push"); r.Code != 0 {
+			t.Fatalf("PC A turso push failed: %s", r.Stderr)
+		}
+		if r := pcB.runWith("", env, "", "sync", "push"); r.Code != 0 {
+			t.Fatalf("PC B turso push with canonical_name collision failed: %s", r.Stderr)
+		}
+		if r := pcA.runWith("", env, "", "sync", "pull"); r.Code != 0 {
+			t.Fatalf("PC A turso pull failed: %s", r.Stderr)
+		}
+
+		for label, pc := range map[string]*acceptanceHarness{"PC A": pcA, "PC B": pcB} {
+			for _, q := range []string{"colliding-box", "10.1.1.1", "10.2.2.2"} {
+				if r := pc.runWith("", env, "", "entity", "get", q); r.Code != 0 || !strings.Contains(r.Stdout, "from B newer") {
+					t.Fatalf("%s entity get %s failed: code=%d out=%q err=%s", label, q, r.Code, r.Stdout, r.Stderr)
+				}
+			}
+			if r := pc.runWith("", env, "", "recall", "from B newer"); r.Code != 0 || !strings.Contains(r.Stdout, "colliding-box") {
+				t.Fatalf("%s recall failed: code=%d out=%q", label, r.Code, r.Stdout)
+			}
+		}
+	})
+
+	t.Run("MutualCanonicalNameSwapAndIDOrderedRename", func(t *testing.T) {
+		const tursoTok = "turso-swap-tok"
+		tursoMem, tursoSrv := startAcceptanceTursoServer(t, tursoTok)
+
+		makeCfg := func(h *acceptanceHarness) {
+			writeConfigFile(t, h, fmt.Sprintf(`[core]
+data_dir = %q
+output_default = "compact"
+
+[sync]
+backend = "turso"
+auto_sync_on_digest = false
+encrypt_remote_db = false
+turso_url = %q
+turso_auth_token_env = "CORTEX_TURSO_TOKEN"
+`, h.dataDir, tursoSrv.URL))
+		}
+
+		pcA := newAcceptanceHarness(t, cortexBin)
+		makeCfg(pcA)
+		if r := pcA.run("", "init"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+		env := []string{"CORTEX_TURSO_TOKEN=" + tursoTok}
+
+		if r := pcA.runWith("", env, "", "--json", "entity", "set", "alpha", "--type", "host", "--summary", "Alpha host"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+		var detA struct {
+			Entity struct {
+				ID string `json:"id"`
+			} `json:"entity"`
+		}
+		_ = json.Unmarshal([]byte(pcA.runWith("", env, "", "--json", "entity", "get", "alpha").Stdout), &detA)
+
+		if r := pcA.runWith("", env, "", "--json", "entity", "set", "beta", "--type", "host", "--summary", "Beta host"); r.Code != 0 {
+			t.Fatal(r.Stderr)
+		}
+		var detB struct {
+			Entity struct {
+				ID string `json:"id"`
+			} `json:"entity"`
+		}
+		_ = json.Unmarshal([]byte(pcA.runWith("", env, "", "--json", "entity", "get", "beta").Stdout), &detB)
+
+		if r := pcA.runWith("", env, "", "sync", "push"); r.Code != 0 {
+			t.Fatalf("initial push failed: %s", r.Stderr)
+		}
+
+		// 1. Mutual swap on remote: alpha <-> beta (same IDs, swapped canonical_name, newer updated_at).
+		tursoMem.mu.Lock()
+		tursoMem.entities[detA.Entity.ID][1] = accHranaValue{Type: "text", Value: "beta"}
+		tursoMem.entities[detA.Entity.ID][9] = accHranaValue{Type: "text", Value: "2099-01-01T00:00:00.000000Z"}
+		tursoMem.entities[detB.Entity.ID][1] = accHranaValue{Type: "text", Value: "alpha"}
+		tursoMem.entities[detB.Entity.ID][9] = accHranaValue{Type: "text", Value: "2099-01-01T00:00:00.000000Z"}
+		tursoMem.mu.Unlock()
+
+		if r := pcA.runWith("", env, "", "sync", "pull"); r.Code != 0 {
+			t.Fatalf("mutual swap sync pull failed: %s", r.Stderr)
+		}
+		if r := pcA.runWith("", env, "", "--json", "entity", "get", "alpha"); r.Code != 0 || !strings.Contains(r.Stdout, detB.Entity.ID) {
+			t.Fatalf("expected alpha -> %s after swap, got code=%d out=%s", detB.Entity.ID, r.Code, r.Stdout)
+		}
+		if r := pcA.runWith("", env, "", "--json", "entity", "get", "beta"); r.Code != 0 || !strings.Contains(r.Stdout, detA.Entity.ID) {
+			t.Fatalf("expected beta -> %s after swap, got code=%d out=%s", detA.Entity.ID, r.Code, r.Stdout)
+		}
+
+		// 2. ID-ordered rename: detA (smaller ULID, currently "beta") -> "alpha", detB (larger ULID, currently "alpha") -> "gamma".
+		tursoMem.mu.Lock()
+		tursoMem.entities[detA.Entity.ID][1] = accHranaValue{Type: "text", Value: "alpha"}
+		tursoMem.entities[detA.Entity.ID][9] = accHranaValue{Type: "text", Value: "2099-02-01T00:00:00.000000Z"}
+		tursoMem.entities[detB.Entity.ID][1] = accHranaValue{Type: "text", Value: "gamma"}
+		tursoMem.entities[detB.Entity.ID][9] = accHranaValue{Type: "text", Value: "2099-02-01T00:00:00.000000Z"}
+		tursoMem.mu.Unlock()
+
+		if r := pcA.runWith("", env, "", "sync", "pull"); r.Code != 0 {
+			t.Fatalf("ID-ordered rename sync pull failed: %s", r.Stderr)
+		}
+		if r := pcA.runWith("", env, "", "--json", "entity", "get", "alpha"); r.Code != 0 || !strings.Contains(r.Stdout, detA.Entity.ID) {
+			t.Fatalf("expected alpha -> %s after ID-ordered rename, got code=%d out=%s", detA.Entity.ID, r.Code, r.Stdout)
+		}
+		if r := pcA.runWith("", env, "", "--json", "entity", "get", "gamma"); r.Code != 0 || !strings.Contains(r.Stdout, detB.Entity.ID) {
+			t.Fatalf("expected gamma -> %s after ID-ordered rename, got code=%d out=%s", detB.Entity.ID, r.Code, r.Stdout)
+		}
+		if r := pcA.runWith("", env, "", "entity", "get", "beta"); r.Code != 1 {
+			t.Fatalf("expected old name beta to no longer exist, got code=%d out=%s", r.Code, r.Stdout)
 		}
 	})
 }

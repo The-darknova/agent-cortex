@@ -1300,11 +1300,10 @@ func (s *CortexStore) ApplyMergedSnapshot(ctx context.Context, merged *MergedSna
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Step 1: Temporarily rename any loser entity rows so UNIQUE(canonical_name) is clear without firing ON DELETE CASCADE.
-	for _, loserID := range merged.LoserEntityIDs {
-		if _, err := tx.ExecContext(ctx, `UPDATE entities SET canonical_name = '__remap_' || id WHERE id = ?`, loserID); err != nil {
-			return fmt.Errorf("step 1 rename loser %s: %w", loserID, err)
-		}
+	// Step 1: Temporarily rename ALL existing entity rows so mutual swaps, cycles, and
+	// ID-ordered renames cannot trigger UNIQUE(canonical_name) collisions or ON DELETE CASCADE.
+	if _, err := tx.ExecContext(ctx, `UPDATE entities SET canonical_name = '__remap_' || id`); err != nil {
+		return fmt.Errorf("step 1 rename entities: %w", err)
 	}
 
 	// Step 2: Upsert all winning entities.

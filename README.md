@@ -1,0 +1,70 @@
+# agent-cortex (`cortex`)
+
+Local-first, harness-agnostic shared knowledge factory, zero-exposure secrets broker, and multi-PC sync CLI for AI coding agents.
+
+## Features
+
+- **Single Static CLI Binary (`cortex`)**: Pure Go (`CGO_ENABLED=0`), no MCP server, with `--compact` (default), `--json`, and `--config <path>` flags.
+- **Two-Tier Embedded SQLite (`modernc.org/sqlite`)**:
+  - `cortex.db`: Curated entities, aliases, relations, rules, and FTS5 index (`cortex_fts`).
+  - `staging.db`: Local-only raw session turns (`sessions`, `chunks`, `chunks_fts`) purged automatically after `pipeline.staging_ttl_hours`.
+- **Progressive Context Injection**: `cortex index` (<200 tokens) -> `cortex recall` / `cortex log search` (pointers + <=20-word snippets) -> `cortex log slice`.
+- **Zero-Exposure Secrets & Execution Broker**: `CRTXV1` Argon2id + AES-256-GCM encrypted `vault.enc`, no plaintext export commands, canonical `allowed_bins` checks, and streaming multi-encoding output scrubbing (`raw`, `base64`, `hex`, `url`) in `cortex exec`.
+- **4-Stage Consolidation & Self-Improvement**: Deduplicates staging chunks, extracts error-to-recovery lessons (`gemini`, `openai`, `ollama`), gates merges by confidence/conflicts, and manages interactive/non-interactive `cortex review` and `cortex schedule` (`systemd --user` / `cron`).
+- **Multi-PC Sync**: Deterministic row-level LWW merge across `ssh` (SFTP), `s3` (S3/R2/MinIO SigV4), and `turso` (libSQL HTTP) with optional `CRTXV1` remote DB encryption and ciphertext-only `vault.enc` transfer.
+
+## Build & Install
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cortex ./cmd/cortex
+install -m 0755 cortex ~/.local/bin/cortex
+```
+
+## Quickstart
+
+```bash
+# 1. Initialize config (~/.config/cortex/config.toml) and SQLite stores (~/.local/share/cortex)
+cortex init
+cortex config validate
+
+# 2. Store entities, aliases, and rules
+cortex entity set jena --type host --summary "Homelab GPU node" --attr os=arch --alias 10.45.0.21
+cortex remember "Never use em-dashes in prose or commits" --type constraint --scope global
+
+# 3. Progressive context retrieval
+cortex index
+cortex recall "10.45.0.21"
+
+# 4. Ingest logs and retrieve snippet pointers + exact turn slices
+cortex ingest --harness claude-code --session sess-1 --file turns.jsonl
+cortex log search "connection refused" --limit 5
+cortex log slice <chunk_id> --window 2
+
+# 5. Zero-exposure secrets and brokered execution
+cortex secret set api_token --scope prod --allow-bin curl --stdin < token.txt
+cortex exec --target jena --env API_TOKEN={{secret:api_token}} -- curl -H "Authorization: Bearer $API_TOKEN" https://example.com
+
+# 6. Consolidate, review, schedule, and sync
+cortex digest --now
+cortex review
+cortex schedule install
+cortex sync push
+cortex sync pull
+```
+
+## Harness Integration & Universal Skill
+
+- Universal agent skill (<200 tokens): `skills/SKILL.md`
+- Install post-turn ingestion hooks for `claude-code`, `gemini-cli`, `codex`, or `generic`:
+
+```bash
+cortex harness list
+cortex harness print claude-code
+cortex harness install claude-code
+```
+
+## Documentation
+
+- [Architecture](doc/architecture.md)
+- [Security Model](doc/security.md)
+- [Multi-PC Sync](doc/sync.md)

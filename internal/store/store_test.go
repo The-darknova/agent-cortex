@@ -301,3 +301,45 @@ func TestStagingIngestSearchAndSlice(t *testing.T) {
 		t.Fatalf("sliced turns = %d..%d, want 8..12", sliced[0].TurnIndex, sliced[4].TurnIndex)
 	}
 }
+
+func TestApplyMergedSnapshotMutualSwapAndRename(t *testing.T) {
+	ctx := context.Background()
+	cs, err := OpenCortex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	ts1 := "2026-01-01T10:00:00.000000Z"
+	ts2 := "2026-01-01T11:00:00.000000Z"
+
+	initial := &MergedSnapshotData{
+		Entities: []Entity{
+			{ID: "E1", CanonicalName: "alpha", Type: "host", Summary: "one", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "D1", CreatedAt: ts1, UpdatedAt: ts1},
+			{ID: "E2", CanonicalName: "beta", Type: "host", Summary: "two", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "D1", CreatedAt: ts1, UpdatedAt: ts1},
+		},
+	}
+	if err := cs.ApplyMergedSnapshot(ctx, initial, ""); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	// Mutual swap: E1 -> "beta", E2 -> "alpha" (neither is a loser!)
+	swapped := &MergedSnapshotData{
+		Entities: []Entity{
+			{ID: "E1", CanonicalName: "beta", Type: "host", Summary: "swapped one", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "D1", CreatedAt: ts1, UpdatedAt: ts2},
+			{ID: "E2", CanonicalName: "alpha", Type: "host", Summary: "swapped two", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "D1", CreatedAt: ts1, UpdatedAt: ts2},
+		},
+	}
+	if err := cs.ApplyMergedSnapshot(ctx, swapped, "last_pull_at"); err != nil {
+		t.Fatalf("mutual swap ApplyMergedSnapshot failed: %v", err)
+	}
+
+	gotBeta, err := cs.GetEntity(ctx, "beta")
+	if err != nil || gotBeta.Entity.ID != "E1" {
+		t.Fatalf("expected beta -> E1, got (%+v, %v)", gotBeta, err)
+	}
+	gotAlpha, err := cs.GetEntity(ctx, "alpha")
+	if err != nil || gotAlpha.Entity.ID != "E2" {
+		t.Fatalf("expected alpha -> E2, got (%+v, %v)", gotAlpha, err)
+	}
+}

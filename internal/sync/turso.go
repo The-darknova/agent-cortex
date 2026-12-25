@@ -203,6 +203,13 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			},
 		})
 	} else {
+		stmts = append(stmts,
+			hranaStmt{SQL: `BEGIN`},
+			hranaStmt{SQL: `DELETE FROM relations`},
+			hranaStmt{SQL: `DELETE FROM entity_aliases`},
+			hranaStmt{SQL: `DELETE FROM entities`},
+			hranaStmt{SQL: `DELETE FROM rules`},
+		)
 		for _, e := range snapshot.Entities {
 			attrJSON, _ := json.Marshal(e.Attributes)
 			stmts = append(stmts, hranaStmt{
@@ -274,6 +281,9 @@ ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, 
 		SQL:  `INSERT INTO cortex_sync_meta(key, value) VALUES('manifest', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 		Args: []hranaValue{textVal(string(mBytes))},
 	})
+	if !b.cfg.EncryptRemoteDB {
+		stmts = append(stmts, hranaStmt{SQL: `COMMIT`})
+	}
 
 	_, err = b.execPipeline(ctx, stmts)
 	return err

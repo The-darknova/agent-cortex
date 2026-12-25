@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.config/cortex/hooks/claude-code/cortex-claude-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

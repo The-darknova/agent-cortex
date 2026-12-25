@@ -312,4 +312,26 @@ func TestPhase1IngestAndProgressiveLogRetrieval(t *testing.T) {
 	if len(plainSlice.Chunks) != 1 || plainSlice.Chunks[0].ExitCode != nil {
 		t.Fatalf("expected nil exit_code for omitted --exit-code, got %+v", plainSlice.Chunks)
 	}
+
+	// Raw JSON tool payload without "content" field on --stdin must be stored verbatim as content
+	rawToolJSON := `{"error":"unauthorized","code":401}`
+	code, out, errOut = runCLI(t, rawToolJSON, "--json", "ingest", "--harness", "codex", "--session", "sess-json-raw", "--role", "tool", "--tool", "curl", "--exit-code", "22", "--stdin")
+	if code != 0 {
+		t.Fatalf("stdin raw JSON tool ingest failed: %s", errOut)
+	}
+	var rawResp struct {
+		ChunkIDs []string `json:"chunk_ids"`
+	}
+	_ = json.Unmarshal([]byte(out), &rawResp)
+	code, out, errOut = runCLI(t, "", "--json", "log", "slice", rawResp.ChunkIDs[0], "--window", "0")
+	if code != 0 {
+		t.Fatalf("slice raw JSON failed: %s", errOut)
+	}
+	var rawSlice struct {
+		Chunks []store.Chunk `json:"chunks"`
+	}
+	_ = json.Unmarshal([]byte(out), &rawSlice)
+	if len(rawSlice.Chunks) != 1 || rawSlice.Chunks[0].Content != rawToolJSON || rawSlice.Chunks[0].ExitCode == nil || *rawSlice.Chunks[0].ExitCode != 22 {
+		t.Fatalf("raw JSON tool payload dropped or corrupted: %+v", rawSlice.Chunks)
+	}
 }
