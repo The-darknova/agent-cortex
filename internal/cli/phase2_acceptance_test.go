@@ -19,12 +19,20 @@ func (h *acceptanceHarness) runWith(dir string, extraEnv []string, stdin string,
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	overrideKeys := map[string]bool{
+		"HOME":              true,
+		"XDG_CONFIG_HOME":   true,
+		"CORTEX_CONFIG":     true,
+		"CORTEX_PASSPHRASE": true,
+	}
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrideKeys[k] = true
+		}
+	}
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "HOME=") ||
-			strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
-			strings.HasPrefix(kv, "CORTEX_CONFIG=") ||
-			strings.HasPrefix(kv, "CORTEX_PASSPHRASE=") {
+		if k, _, ok := strings.Cut(kv, "="); ok && overrideKeys[k] {
 			continue
 		}
 		env = append(env, kv)

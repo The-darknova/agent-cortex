@@ -1,0 +1,438 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danny/agent-cortex/internal/config"
+	"github.com/danny/agent-cortex/internal/store"
+)
+
+func TestWorkerClientsGeminiOpenAIOllamaAndFenceStripping(t *testing.T) {
+	ctx := context.Background()
+	sampleResp := DigestResponse{
+		EntitiesUpsert: []EntityCandidate{{
+			CanonicalName: "k8s-prod",
+			Type:          "cluster",
+			Summary:       "Production Kubernetes cluster",
+			Confidence:    0.92,
+		}},
+		LessonsLearned: []LessonCandidate{{
+			Title:      "Check kubeconfig context",
+			Content:    "Always verify kubectl config current-context before apply.",
+			Scope:      "k8s",
+			Confidence: 0.90,
+		}},
+	}
+	sampleJSON, _ := json.Marshal(sampleResp)
+
+	// 1. Gemini (wrapped in markdown code fence + header check)
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/models/gemini-2.5-flash:generateContent" {
+			t.Fatalf("unexpected gemini path: %s", r.URL.Path)
+		}
+		if r.Header.Get("x-goog-api-key") != "gem-key" {
+			t.Fatalf("missing gemini key header")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"parts": []any{
+							map[string]any{"text": "```json\n" + string(sampleJSON) + "\n```"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer geminiSrv.Close()
+
+	// 2. OpenAI
+	openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Fatalf("unexpected openai path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer oa-key" {
+			t.Fatalf("missing openai auth header")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{
+				map[string]any{
+					"message": map[string]any{"content": string(sampleJSON)},
+				},
+			},
+		})
+	}))
+	defer openaiSrv.Close()
+
+	// 3. Ollama
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Fatalf("unexpected ollama path: %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]any{"content": string(sampleJSON)},
+		})
+	}))
+	defer ollamaSrv.Close()
+
+	for _, tc := range []struct {
+		provider string
+		model    string
+		baseURL  string
+		apiKey   string
+	}{
+		{"gemini", "gemini-2.5-flash", geminiSrv.URL, "gem-key"},
+		{"openai", "gpt-4o-mini", openaiSrv.URL, "oa-key"},
+		{"ollama", "qwen2.5:7b", ollamaSrv.URL, ""},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			t.Setenv("CORTEX_LLM_KEY", tc.apiKey)
+			cfg := config.DefaultConfig().Pipeline
+			cfg.WorkerProvider = tc.provider
+			cfg.WorkerModel = tc.model
+			cfg.WorkerBaseURL = tc.baseURL
+
+			wc, err := NewWorkerClient(cfg)
+			if err != nil {
+				t.Fatalf("NewWorkerClient: %v", err)
+			}
+			got, err := wc.Consolidate(ctx, DigestRequest{Chunks: []DigestChunk{{ChunkID: "1", Content: "hi"}}})
+			if err != nil {
+				t.Fatalf("Consolidate: %v", err)
+			}
+			if len(got.EntitiesUpsert) != 1 || got.EntitiesUpsert[0].CanonicalName != "k8s-prod" {
+				t.Fatalf("unexpected response: %+v", got)
+			}
+		})
+	}
+}
+
+type mockWorker struct {
+	called int
+	last   DigestRequest
+	resp   *DigestResponse
+	err    error
+}
+
+func (m *mockWorker) Consolidate(ctx context.Context, req DigestRequest) (*DigestResponse, error) {
+	m.called++
+	m.last = req
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.resp, nil
+}
+
+func TestDigestDedupRecoveryHintsConflictsAtomicityAndTTLPurge(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Core.DataDir = dataDir
+	cfg.Pipeline.AutoMergeConfidence = 0.85
+	cfg.Pipeline.StagingTTLHours = 24
+	cfg.Sync.Backend = "none"
+
+	cs, err := store.OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	ss, err := store.OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Seed user_direct entity with attribute os=arch (will conflict with os=ubuntu)
+	sum := "User curated server"
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+		CanonicalName: "jena",
+		Type:          "host",
+		Summary:       &sum,
+		Attributes:    map[string]string{"os": "arch"},
+		Source:        "user_direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed digest_auto entity for non-conflicting refinement
+	autoSum := "Old summary"
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+		CanonicalName: "nas",
+		Type:          "host",
+		Summary:       &autoSum,
+		Source:        "digest_auto",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty batch short-circuit skips WorkerClient
+	mw := &mockWorker{}
+	resEmpty, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: mw})
+	if err != nil {
+		t.Fatalf("empty RunDigest: %v", err)
+	}
+	if mw.called != 0 || resEmpty.BatchSize != 0 {
+		t.Fatalf("expected WorkerClient skipped on empty batch, called=%d", mw.called)
+	}
+
+	// 2. Ingest duplicate chunks + error-to-recovery pair (exit_code=255 -> 0) + ANSI noise
+	ecErr := 255
+	ecOK := 0
+	chunks, err := ss.IngestChunks(ctx, "sess-rec", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "tool", ToolName: "ssh", Content: "\x1b[31mssh: connect to jena port 22: Connection refused\x1b[0m", ExitCode: &ecErr},
+		{Role: "tool", ToolName: "ssh", Content: "\x1b[31mssh: connect to jena port 22: Connection refused\x1b[0m", ExitCode: &ecErr}, // identical content_hash
+		{Role: "tool", ToolName: "ssh", Content: "ssh -p 2222 jena connected ok", ExitCode: &ecOK},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Age the first chunk > 48h to verify TTL purge in Stage 4
+	oldTS := time.Now().UTC().Add(-48 * time.Hour).Format(store.TimestampFormat)
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = ? WHERE id = ?`, oldTS, chunks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Stage 2 error atomicity: processed must remain 0 and old chunk must NOT be purged
+	errWorker := &mockWorker{err: errors.New("upstream 503")}
+	if _, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: errWorker}); err == nil {
+		t.Fatal("expected error from failing worker")
+	}
+	tot, unproc, _ := ss.Stats(ctx)
+	if tot != 3 || unproc != 3 {
+		t.Fatalf("Stage 2 failure mutated staging.db: tot=%d unproc=%d", tot, unproc)
+	}
+
+	// 4. Dry-run does not mutate either DB
+	goodWorker := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				// Conflicting user_direct attr -> entity_review
+				{CanonicalName: "jena", Type: "host", Summary: "Jena", Attributes: map[string]string{"os": "ubuntu"}, Confidence: 0.95},
+				// Clean high-confidence entity -> auto-merged
+				{CanonicalName: "router", Type: "network", Summary: "Core router", Confidence: 0.92},
+			},
+			LessonsLearned: []LessonCandidate{
+				{Title: "Use SSH port 2222 on jena", Content: "Connect to jena via port 2222 instead of 22.", Scope: "homelab", Confidence: 0.91},
+			},
+			Refinements: []Refinement{
+				// High confidence on digest_auto entity -> auto-applied
+				{TargetType: "entity", TargetNameOrID: "nas", UpdatedSummary: "TrueNAS storage node", Confidence: 0.90},
+				// Conflict with user_direct entity -> refinement_review
+				{TargetType: "entity", TargetNameOrID: "jena", UpdatedSummary: "Overwritten summary", Confidence: 0.99},
+			},
+		},
+	}
+	dryRes, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{DryRun: true, Worker: goodWorker})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dryRes.UniqueChunks != 2 || dryRes.Deduplicated != 1 || dryRes.RecoveryHints != 1 {
+		t.Fatalf("unexpected Stage 1 dedup/hints: %+v", dryRes)
+	}
+	if _, unprocAfterDry, _ := ss.Stats(ctx); unprocAfterDry != 3 {
+		t.Fatalf("dry-run mutated staging.db: unproc=%d", unprocAfterDry)
+	}
+	if _, err := cs.GetEntity(ctx, "router"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("dry-run mutated cortex.db")
+	}
+
+	// 5. Real digest run
+	var warnBuf bytes.Buffer
+	res, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: goodWorker, Stderr: &warnBuf})
+	if err != nil {
+		t.Fatalf("RunDigest: %v", err)
+	}
+	if res.EntitiesMerged != 1 || res.LessonsMerged != 1 || res.RefinementsMerged != 1 || res.PendingQueued != 2 || res.PurgedExpired != 1 {
+		t.Fatalf("unexpected digest result: %+v", res)
+	}
+	if !strings.Contains(warnBuf.String(), "auto-sync skipped") {
+		t.Fatalf("expected non-fatal auto-sync warning, got %q", warnBuf.String())
+	}
+
+	// Verify ANSI stripped & recovery hint populated in worker request
+	if len(goodWorker.last.RecoveryHints) != 1 || goodWorker.last.RecoveryHints[0].ErrorExitCode != 255 {
+		t.Fatalf("missing recovery hint: %+v", goodWorker.last.RecoveryHints)
+	}
+	if strings.Contains(goodWorker.last.Chunks[0].Content, "\x1b[") {
+		t.Fatalf("ANSI escape was not stripped: %q", goodWorker.last.Chunks[0].Content)
+	}
+
+	// Verify nas refined, router merged, lesson active, and 2 pending reviews (excluded from ListRules!)
+	nas, err := cs.GetEntity(ctx, "nas")
+	if err != nil || nas.Entity.Summary != "TrueNAS storage node" {
+		t.Fatalf("nas refinement failed: (%+v, %v)", nas, err)
+	}
+	rules, err := cs.ListRules(ctx, "", "active")
+	if err != nil || len(rules) != 1 || rules[0].Category != "lesson" {
+		t.Fatalf("active rules = %+v (err=%v)", rules, err)
+	}
+	pending, err := cs.ListPendingReview(ctx)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending_review = %+v (err=%v)", pending, err)
+	}
+
+	// Verify TTL purge removed expired chunk (leaving 2 processed chunks)
+	totAfter, unprocAfter, _ := ss.Stats(ctx)
+	if totAfter != 2 || unprocAfter != 0 {
+		t.Fatalf("post-Stage4 staging stats: tot=%d unproc=%d, want 2/0", totAfter, unprocAfter)
+	}
+
+	// 6. Test Review resolution for entity_review and refinement_review
+	for _, p := range pending {
+		if p.Category == "entity_review" {
+			if err := ResolveReviewItem(ctx, cs, &p, "approve", ""); err != nil {
+				t.Fatalf("approve entity_review: %v", err)
+			}
+		} else if p.Category == "refinement_review" {
+			if err := ResolveReviewItem(ctx, cs, &p, "edit", "Approved edited jena summary"); err != nil {
+				t.Fatalf("edit refinement_review: %v", err)
+			}
+		}
+	}
+	jena, err := cs.GetEntity(ctx, "jena")
+	if err != nil || jena.Entity.Attributes["os"] != "ubuntu" || jena.Entity.Summary != "Approved edited jena summary" {
+		t.Fatalf("reviewed jena mismatch: %+v (err=%v)", jena, err)
+	}
+	if rem, _ := cs.ListPendingReview(ctx); len(rem) != 0 {
+		t.Fatalf("expected 0 pending reviews left, got %d", len(rem))
+	}
+}
+
+func TestInteractiveReviewFlow(t *testing.T) {
+	ctx := context.Background()
+	cs, err := store.OpenCortex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	c := 0.5
+	for _, title := range []string{"rule-approve", "rule-edit", "rule-reject", "rule-skip"} {
+		if _, err := cs.AddRule(ctx, store.AddRuleInput{
+			Category:   "preference",
+			Title:      title,
+			Content:    "orig " + title,
+			Scope:      "global",
+			Confidence: &c,
+			Source:     "digest_auto",
+			Status:     "pending_review",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	input := "a\ne\nedited content\nr\ns\n"
+	var out bytes.Buffer
+	res, err := RunInteractiveReview(ctx, cs, strings.NewReader(input), &out)
+	if err != nil {
+		t.Fatalf("RunInteractiveReview: %v", err)
+	}
+	if res.Pending != 4 || res.Approved != 1 || res.Edited != 1 || res.Rejected != 1 || res.Skipped != 1 {
+		t.Fatalf("unexpected interactive review result: %+v", res)
+	}
+	active, _ := cs.ListRules(ctx, "", "active")
+	if len(active) != 2 {
+		t.Fatalf("expected 2 active rules after interactive review, got %d", len(active))
+	}
+	rem, _ := cs.ListPendingReview(ctx)
+	if len(rem) != 1 || rem[0].Title != "rule-skip" {
+		t.Fatalf("expected rule-skip to remain pending, got %+v", rem)
+	}
+}
+
+type fakeCmdRunner struct {
+	calls   []string
+	crontab string
+	systemd bool
+}
+
+func (f *fakeCmdRunner) Run(ctx context.Context, stdin string, name string, args ...string) (string, string, error) {
+	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+	switch name {
+	case "systemctl":
+		if !f.systemd {
+			return "offline", "Failed to connect to bus", errors.New("exit 1")
+		}
+		if len(args) >= 2 && args[1] == "is-active" {
+			return "active\n", "", nil
+		}
+		return "running\n", "", nil
+	case "crontab":
+		if len(args) == 1 && args[0] == "-l" {
+			if f.crontab == "" {
+				return "", "no crontab for user", errors.New("exit 1")
+			}
+			return f.crontab, "", nil
+		}
+		if len(args) == 1 && args[0] == "-" {
+			f.crontab = stdin
+			return "", "", nil
+		}
+	}
+	return "", "", fmt.Errorf("unexpected cmd %s %v", name, args)
+}
+
+func TestScheduleSystemdAndCronBackends(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+
+	// 1. Auto selects systemd when systemctl --user is running
+	sysRunner := &fakeCmdRunner{systemd: true}
+	be, err := ResolveSchedulerBackend(ctx, "auto", sysRunner, home)
+	if err != nil || be.Name() != "systemd" {
+		t.Fatalf("expected systemd backend, got (%v, %v)", be, err)
+	}
+	if err := be.Install(ctx, "0 */6 * * *", "/usr/local/bin/cortex", "/etc/cortex/config.toml"); err != nil {
+		t.Fatalf("systemd install: %v", err)
+	}
+	timerFile := filepath.Join(home, ".config/systemd/user/cortex-digest.timer")
+	if _, err := os.Stat(timerFile); err != nil {
+		t.Fatalf("missing timer unit: %v", err)
+	}
+	st, err := be.Status(ctx)
+	if err != nil || !st.Installed || !st.Active {
+		t.Fatalf("systemd status: %+v (err=%v)", st, err)
+	}
+	if err := be.Uninstall(ctx); err != nil {
+		t.Fatalf("systemd uninstall: %v", err)
+	}
+	if _, err := os.Stat(timerFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("timer file not removed on uninstall")
+	}
+
+	// 2. Auto falls back to cron when systemd is unavailable
+	cronRunner := &fakeCmdRunner{systemd: false, crontab: "0 1 * * * /bin/backup\n"}
+	be2, err := ResolveSchedulerBackend(ctx, "auto", cronRunner, home)
+	if err != nil || be2.Name() != "cron" {
+		t.Fatalf("expected cron fallback, got (%v, %v)", be2, err)
+	}
+	if err := be2.Install(ctx, "0 */6 * * *", "/usr/local/bin/cortex", "/etc/cortex/config.toml"); err != nil {
+		t.Fatalf("cron install: %v", err)
+	}
+	st2, err := be2.Status(ctx)
+	if err != nil || !st2.Installed || st2.Schedule != "0 */6 * * *" {
+		t.Fatalf("cron status: %+v (err=%v)", st2, err)
+	}
+	if !strings.Contains(cronRunner.crontab, "/bin/backup") {
+		t.Fatalf("cron install clobbered existing entry: %q", cronRunner.crontab)
+	}
+	if err := be2.Uninstall(ctx); err != nil {
+		t.Fatalf("cron uninstall: %v", err)
+	}
+	if strings.Contains(cronRunner.crontab, cronTag) || !strings.Contains(cronRunner.crontab, "/bin/backup") {
+		t.Fatalf("cron uninstall unexpected state: %q", cronRunner.crontab)
+	}
+}

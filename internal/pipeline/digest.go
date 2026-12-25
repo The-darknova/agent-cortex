@@ -1,0 +1,520 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/danny/agent-cortex/internal/config"
+	"github.com/danny/agent-cortex/internal/store"
+)
+
+var (
+	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	multiSpaceRe     = regexp.MustCompile(`[ \t]{2,}`)
+	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
+)
+
+// AutoSyncFunc optionally triggers remote push after Stage 4 commits locally.
+type AutoSyncFunc func(ctx context.Context) error
+
+// DigestOptions configures a single RunDigest execution.
+type DigestOptions struct {
+	DryRun   bool
+	Now      bool
+	Worker   WorkerClient
+	AutoSync AutoSyncFunc
+	Stderr   io.Writer
+}
+
+// DigestResult summarizes the outcome of all 4 digest stages.
+type DigestResult struct {
+	BatchSize         int      `json:"batch_size"`
+	UniqueChunks      int      `json:"unique_chunks"`
+	Deduplicated      int      `json:"deduplicated"`
+	RecoveryHints     int      `json:"recovery_hints"`
+	EntitiesMerged    int      `json:"entities_merged"`
+	RulesMerged       int      `json:"rules_merged"`
+	LessonsMerged     int      `json:"lessons_merged"`
+	RefinementsMerged int      `json:"refinements_merged"`
+	PendingQueued     int      `json:"pending_queued"`
+	PurgedExpired     int      `json:"purged_expired"`
+	DryRun            bool     `json:"dry_run"`
+	AutoSynced        bool     `json:"auto_synced"`
+	Plan              []string `json:"plan,omitempty"`
+}
+
+// RunDigest executes the 4-stage consolidation pipeline cleanly and atomically.
+func RunDigest(ctx context.Context, cfg *config.Config, cs *store.CortexStore, ss *store.StagingStore, opts DigestOptions) (*DigestResult, error) {
+	res := &DigestResult{DryRun: opts.DryRun}
+
+	// Stage 1: Fetch unprocessed chunks, deduplicate by content_hash, sanitize, detect error-to-recovery pairs.
+	rawChunks, err := ss.ListUnprocessedChunks(ctx, cfg.Pipeline.MaxChunksPerDigest)
+	if err != nil {
+		return nil, fmt.Errorf("stage 1 list chunks: %w", err)
+	}
+	res.BatchSize = len(rawChunks)
+
+	// Empty batch short-circuit: skip Stage 2 (WorkerClient) and Stage 3 entirely.
+	if len(rawChunks) == 0 {
+		if !opts.DryRun {
+			purged, err := runStage4Cleanup(ctx, cfg, cs, ss, nil)
+			if err != nil {
+				return nil, err
+			}
+			res.PurgedExpired = purged
+		}
+		return res, nil
+	}
+
+	allBatchIDs := make([]string, 0, len(rawChunks))
+	seenHashes := make(map[string]struct{}, len(rawChunks))
+	uniqueChunks := make([]DigestChunk, 0, len(rawChunks))
+	for _, c := range rawChunks {
+		allBatchIDs = append(allBatchIDs, c.ID)
+		if _, dup := seenHashes[c.ContentHash]; dup {
+			res.Deduplicated++
+			continue
+		}
+		seenHashes[c.ContentHash] = struct{}{}
+		uniqueChunks = append(uniqueChunks, DigestChunk{
+			ChunkID:   c.ID,
+			SessionID: c.SessionID,
+			Harness:   c.Harness,
+			Workspace: c.Workspace,
+			TurnIndex: c.TurnIndex,
+			Role:      c.Role,
+			ToolName:  c.ToolName,
+			ExitCode:  c.ExitCode,
+			Content:   SanitizeNoise(c.Content),
+		})
+	}
+	res.UniqueChunks = len(uniqueChunks)
+
+	hints := detectRecoveryHints(uniqueChunks)
+	res.RecoveryHints = len(hints)
+
+	// Lightweight existing memory context for refinements.
+	existingEnts, _ := cs.ListEntities(ctx, "")
+	entNames := make([]string, 0, len(existingEnts))
+	for _, e := range existingEnts {
+		entNames = append(entNames, e.CanonicalName)
+	}
+	existingRules, _ := cs.ListRules(ctx, "", "active")
+	ruleTitles := make([]string, 0, len(existingRules))
+	for _, r := range existingRules {
+		ruleTitles = append(ruleTitles, r.Title)
+	}
+
+	// Stage 2: Call WorkerClient (errors abort BEFORE Stage 3/4 so processed remains 0).
+	worker := opts.Worker
+	if worker == nil {
+		worker, err = NewWorkerClient(cfg.Pipeline)
+		if err != nil {
+			return nil, fmt.Errorf("stage 2 init worker: %w", err)
+		}
+	}
+
+	resp, err := worker.Consolidate(ctx, DigestRequest{
+		Chunks:           uniqueChunks,
+		RecoveryHints:    hints,
+		ExistingEntities: entNames,
+		ExistingRules:    ruleTitles,
+		SelfImprove:      cfg.Pipeline.SelfImprove,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("stage 2 consolidate: %w", err)
+	}
+
+	// Stage 3: Confidence-gated merge (or dry-run plan). Any error aborts BEFORE Stage 4.
+	if err := applyConsolidation(ctx, cfg, cs, resp, opts.DryRun, res); err != nil {
+		return nil, fmt.Errorf("stage 3 merge: %w", err)
+	}
+
+	if opts.DryRun {
+		return res, nil
+	}
+
+	// Stage 4: Mark batch processed, purge TTL-expired chunks, optimize FTS, record timestamp.
+	purged, err := runStage4Cleanup(ctx, cfg, cs, ss, allBatchIDs)
+	if err != nil {
+		return nil, err
+	}
+	res.PurgedExpired = purged
+
+	// Optional non-fatal auto-sync after Stage 4 commits locally.
+	if cfg.Sync.AutoSyncOnDigest {
+		if !isSyncConfigured(cfg.Sync) {
+			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not configured", cfg.Sync.Backend)
+		} else if opts.AutoSync == nil {
+			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not attached", cfg.Sync.Backend)
+		} else if syncErr := opts.AutoSync(ctx); syncErr != nil {
+			warnStderr(opts.Stderr, "auto-sync warning (local digest kept): %v", syncErr)
+		} else {
+			res.AutoSynced = true
+		}
+	}
+
+	return res, nil
+}
+
+func runStage4Cleanup(ctx context.Context, cfg *config.Config, cs *store.CortexStore, ss *store.StagingStore, batchIDs []string) (int, error) {
+	if len(batchIDs) > 0 {
+		if err := ss.MarkChunksProcessed(ctx, batchIDs); err != nil {
+			return 0, fmt.Errorf("stage 4 mark processed: %w", err)
+		}
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(cfg.Pipeline.StagingTTLHours) * time.Hour).Format(store.TimestampFormat)
+	purged, err := ss.PurgeExpiredChunks(ctx, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("stage 4 ttl purge: %w", err)
+	}
+	if err := cs.OptimizeFTS(ctx); err != nil {
+		return purged, fmt.Errorf("stage 4 optimize cortex_fts: %w", err)
+	}
+	if err := ss.OptimizeFTS(ctx); err != nil {
+		return purged, fmt.Errorf("stage 4 optimize chunks_fts: %w", err)
+	}
+	if err := cs.SetSyncMeta(ctx, "last_digest_at", store.NowUTC()); err != nil {
+		return purged, fmt.Errorf("stage 4 record last_digest_at: %w", err)
+	}
+	return purged, nil
+}
+
+func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.CortexStore, resp *DigestResponse, dryRun bool, res *DigestResult) error {
+	if resp == nil {
+		return nil
+	}
+	threshold := cfg.Pipeline.AutoMergeConfidence
+
+	// 1. Entities
+	for _, cand := range resp.EntitiesUpsert {
+		name := strings.TrimSpace(cand.CanonicalName)
+		if name == "" {
+			continue
+		}
+		existing, err := cs.GetEntity(ctx, name)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+
+		conflict := false
+		if existing != nil && existing.Entity.Source == "user_direct" {
+			for k, v := range cand.Attributes {
+				if cur, ok := existing.Entity.Attributes[k]; ok && cur != v {
+					conflict = true
+					break
+				}
+			}
+		}
+
+		if conflict || cand.Confidence < threshold {
+			res.PendingQueued++
+			if dryRun {
+				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", name, cand.Confidence, conflict))
+				continue
+			}
+			rawJSON, err := json.Marshal(cand)
+			if err != nil {
+				return err
+			}
+			conf := cand.Confidence
+			if _, err := cs.AddRule(ctx, store.AddRuleInput{
+				Category:   "entity_review",
+				Title:      name,
+				Content:    string(rawJSON),
+				Scope:      "global",
+				Confidence: &conf,
+				Source:     "digest_auto",
+				Status:     "pending_review",
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		res.EntitiesMerged++
+		if dryRun {
+			res.Plan = append(res.Plan, fmt.Sprintf("merge entity: %s (conf=%.2f)", name, cand.Confidence))
+			continue
+		}
+		var sumPtr *string
+		if strings.TrimSpace(cand.Summary) != "" {
+			s := strings.TrimSpace(cand.Summary)
+			sumPtr = &s
+		}
+		conf := cand.Confidence
+		if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+			CanonicalName: name,
+			Type:          cand.Type,
+			Summary:       sumPtr,
+			Attributes:    cand.Attributes,
+			Aliases:       cand.Aliases,
+			Confidence:    &conf,
+			Source:        "digest_auto",
+		}); err != nil {
+			return err
+		}
+	}
+
+	// 2. Rules
+	for _, rc := range resp.RulesUpsert {
+		if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, false); err != nil {
+			return err
+		}
+	}
+
+	// 3. Lessons learned (when self_improve is enabled)
+	if cfg.Pipeline.SelfImprove {
+		for _, lc := range resp.LessonsLearned {
+			rc := RuleCandidate{
+				Category:   "lesson",
+				Title:      lc.Title,
+				Content:    lc.Content,
+				Scope:      lc.Scope,
+				Confidence: lc.Confidence,
+			}
+			if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, true); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 4. Refinements
+	for _, ref := range resp.Refinements {
+		tt := strings.TrimSpace(ref.TargetType)
+		target := strings.TrimSpace(ref.TargetNameOrID)
+		updated := strings.TrimSpace(ref.UpdatedSummary)
+		if target == "" || updated == "" {
+			continue
+		}
+
+		var (
+			found      bool
+			userDirect bool
+			entDetail  *store.EntityDetail
+			ruleTarget *store.Rule
+		)
+		switch tt {
+		case "entity":
+			d, err := cs.GetEntity(ctx, target)
+			if err == nil {
+				found = true
+				entDetail = d
+				userDirect = d.Entity.Source == "user_direct"
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		case "rule":
+			r, err := cs.FindRuleByIDOrTitle(ctx, target)
+			if err == nil {
+				found = true
+				ruleTarget = r
+				userDirect = r.Source == "user_direct"
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		default:
+			tt = "entity"
+		}
+
+		if found && !userDirect && ref.Confidence >= threshold {
+			res.RefinementsMerged++
+			if dryRun {
+				res.Plan = append(res.Plan, fmt.Sprintf("apply refinement: %s:%s (conf=%.2f)", tt, target, ref.Confidence))
+				continue
+			}
+			conf := ref.Confidence
+			if tt == "entity" {
+				if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+					CanonicalName: entDetail.Entity.CanonicalName,
+					Type:          entDetail.Entity.Type,
+					Summary:       &updated,
+					Confidence:    &conf,
+					Source:        "digest_auto",
+				}); err != nil {
+					return err
+				}
+			} else {
+				if _, err := cs.UpdateRule(ctx, ruleTarget.ID, "", updated, "", "active", "digest_auto", &conf); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		res.PendingQueued++
+		if dryRun {
+			res.Plan = append(res.Plan, fmt.Sprintf("queue refinement_review: %s:%s (conf=%.2f)", tt, target, ref.Confidence))
+			continue
+		}
+		rawJSON, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		conf := ref.Confidence
+		if _, err := cs.AddRule(ctx, store.AddRuleInput{
+			Category:   "refinement_review",
+			Title:      tt + ":" + target,
+			Content:    string(rawJSON),
+			Scope:      "global",
+			Confidence: &conf,
+			Source:     "digest_auto",
+			Status:     "pending_review",
+		}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandidate, threshold float64, dryRun bool, res *DigestResult, isLesson bool) error {
+	content := strings.TrimSpace(rc.Content)
+	if content == "" {
+		return nil
+	}
+	cat := strings.TrimSpace(rc.Category)
+	if cat == "" {
+		cat = "general"
+	}
+	scope := strings.TrimSpace(rc.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	title := strings.TrimSpace(rc.Title)
+	if title == "" {
+		words := strings.Fields(content)
+		if len(words) > 6 {
+			words = words[:6]
+		}
+		title = strings.Join(words, " ")
+	}
+
+	existing, err := cs.FindActiveRuleByKey(ctx, cat, title, scope)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	conflict := existing != nil && existing.Source == "user_direct" && strings.TrimSpace(existing.Content) != content
+	if conflict || rc.Confidence < threshold {
+		res.PendingQueued++
+		if dryRun {
+			res.Plan = append(res.Plan, fmt.Sprintf("queue rule (%s): %s (conf=%.2f conflict=%t)", cat, title, rc.Confidence, conflict))
+			return nil
+		}
+		conf := rc.Confidence
+		_, err := cs.AddRule(ctx, store.AddRuleInput{
+			Category:   cat,
+			Title:      title,
+			Content:    content,
+			Scope:      scope,
+			Confidence: &conf,
+			Source:     "digest_auto",
+			Status:     "pending_review",
+		})
+		return err
+	}
+
+	if isLesson {
+		res.LessonsMerged++
+	} else {
+		res.RulesMerged++
+	}
+	if dryRun {
+		res.Plan = append(res.Plan, fmt.Sprintf("merge rule (%s): %s (conf=%.2f)", cat, title, rc.Confidence))
+		return nil
+	}
+
+	conf := rc.Confidence
+	if existing != nil && existing.Source != "user_direct" {
+		_, err := cs.UpdateRule(ctx, existing.ID, title, content, scope, "active", "digest_auto", &conf)
+		return err
+	}
+	_, err = cs.AddRule(ctx, store.AddRuleInput{
+		Category:   cat,
+		Title:      title,
+		Content:    content,
+		Scope:      scope,
+		Confidence: &conf,
+		Source:     "digest_auto",
+		Status:     "active",
+	})
+	return err
+}
+
+// SanitizeNoise strips ANSI escape sequences and collapses excessive whitespace.
+func SanitizeNoise(s string) string {
+	s = ansiEscapeRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(multiSpaceRe.ReplaceAllString(lines[i], " "))
+	}
+	cleaned := strings.Join(lines, "\n")
+	cleaned = multiNewlineRe.ReplaceAllString(cleaned, "\n\n")
+	return strings.TrimSpace(cleaned)
+}
+
+func detectRecoveryHints(chunks []DigestChunk) []RecoveryHint {
+	var hints []RecoveryHint
+	for i := 0; i < len(chunks); i++ {
+		errChunk := chunks[i]
+		if errChunk.ExitCode == nil || *errChunk.ExitCode == 0 {
+			continue
+		}
+		for j := i + 1; j < len(chunks); j++ {
+			recChunk := chunks[j]
+			if recChunk.SessionID != errChunk.SessionID {
+				break
+			}
+			if recChunk.ExitCode != nil && *recChunk.ExitCode == 0 {
+				hints = append(hints, RecoveryHint{
+					SessionID:         errChunk.SessionID,
+					ErrorChunkID:      errChunk.ChunkID,
+					ErrorTurnIndex:    errChunk.TurnIndex,
+					ErrorExitCode:     *errChunk.ExitCode,
+					ErrorSnippet:      clipSnippet(errChunk.Content, 160),
+					RecoveryChunkID:   recChunk.ChunkID,
+					RecoveryTurnIndex: recChunk.TurnIndex,
+					RecoverySnippet:   clipSnippet(recChunk.Content, 160),
+				})
+				break
+			}
+		}
+	}
+	return hints
+}
+
+func clipSnippet(s string, maxChars int) string {
+	r := []rune(s)
+	if len(r) <= maxChars {
+		return s
+	}
+	return string(r[:maxChars-3]) + "..."
+}
+
+func isSyncConfigured(sc config.SyncConfig) bool {
+	switch sc.Backend {
+	case "ssh":
+		return strings.TrimSpace(sc.SSHHost) != ""
+	case "s3":
+		return strings.TrimSpace(sc.S3Bucket) != ""
+	case "turso":
+		return strings.TrimSpace(sc.TursoURL) != ""
+	default:
+		return false
+	}
+}
+
+func warnStderr(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "warning: "+format+"\n", args...)
+}

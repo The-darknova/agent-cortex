@@ -313,3 +313,113 @@ func makeSnippet(content string, tokens []string, maxWords int) string {
 	}
 	return strings.Join(slice, " ")
 }
+
+// UnprocessedChunk holds a staging chunk alongside its session harness and workspace.
+type UnprocessedChunk struct {
+	Chunk
+	Harness   string `json:"harness"`
+	Workspace string `json:"workspace"`
+}
+
+// ListUnprocessedChunks returns up to limit unprocessed chunks ordered by (session_id, turn_index ASC).
+func (s *StagingStore) ListUnprocessedChunks(ctx context.Context, limit int) ([]UnprocessedChunk, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT c.id, c.session_id, c.turn_index, c.role, c.content, c.tool_name, c.exit_code, c.content_hash, c.processed, c.created_at,
+       s.harness, s.workspace
+FROM chunks c
+JOIN sessions s ON s.id = c.session_id
+WHERE c.processed = 0
+ORDER BY c.session_id ASC, c.turn_index ASC, c.created_at ASC
+LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []UnprocessedChunk{}
+	for rows.Next() {
+		var (
+			uc      UnprocessedChunk
+			exitVal sql.NullInt64
+		)
+		if err := rows.Scan(
+			&uc.ID, &uc.SessionID, &uc.TurnIndex, &uc.Role, &uc.Content, &uc.ToolName,
+			&exitVal, &uc.ContentHash, &uc.Processed, &uc.CreatedAt, &uc.Harness, &uc.Workspace,
+		); err != nil {
+			return nil, err
+		}
+		if exitVal.Valid {
+			v := int(exitVal.Int64)
+			uc.ExitCode = &v
+		}
+		out = append(out, uc)
+	}
+	return out, rows.Err()
+}
+
+// MarkChunksProcessed marks the specified chunk IDs as processed = 1.
+func (s *StagingStore) MarkChunksProcessed(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET processed = 1 WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, id := range ids {
+		if _, err := stmt.ExecContext(ctx, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// PurgeExpiredChunks deletes chunks older than cutoffUTC along with their chunks_fts rows
+// and any sessions left with zero remaining chunks.
+func (s *StagingStore) PurgeExpiredChunks(ctx context.Context, cutoffUTC string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM chunks_fts
+WHERE chunk_id IN (SELECT id FROM chunks WHERE created_at < ?)`, cutoffUTC); err != nil {
+		return 0, err
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE created_at < ?`, cutoffUTC)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM sessions
+WHERE id NOT IN (SELECT DISTINCT session_id FROM chunks)`); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(deleted), nil
+}
+
+// OptimizeFTS optimizes the chunks_fts index.
+func (s *StagingStore) OptimizeFTS(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')`)
+	return err
+}

@@ -1,0 +1,131 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/danny/agent-cortex/internal/pipeline"
+	"github.com/danny/agent-cortex/internal/store"
+	"github.com/spf13/cobra"
+)
+
+func init() {
+	RegisterCommand(newReviewCmd)
+}
+
+func newReviewCmd(app *App) *cobra.Command {
+	var (
+		listFlag    bool
+		approveID   string
+		rejectID    string
+		editID      string
+		editContent string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "review",
+		Short: "Review, approve, edit, or reject pending_review consolidation items",
+		Args:  UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			modeCount := 0
+			if listFlag {
+				modeCount++
+			}
+			if approveID != "" {
+				modeCount++
+			}
+			if rejectID != "" {
+				modeCount++
+			}
+			if editID != "" {
+				modeCount++
+			}
+			if modeCount > 1 {
+				return NewExitError(2, "--list, --approve, --reject, and --edit are mutually exclusive")
+			}
+			if editID != "" && strings.TrimSpace(editContent) == "" {
+				return NewExitError(2, "--edit requires non-empty --content")
+			}
+			if cmd.Flags().Changed("content") && editID == "" {
+				return NewExitError(2, "--content requires --edit")
+			}
+
+			cs, err := app.OpenCortex()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = cs.Close() }()
+
+			if listFlag {
+				items, err := cs.ListPendingReview(cmd.Context())
+				if err != nil {
+					return WrapExitError(1, err)
+				}
+				if app.JSONMode {
+					return WriteJSON(app.Stdout, map[string]any{"pending": items})
+				}
+				if len(items) == 0 {
+					_, err = fmt.Fprintln(app.Stdout, "none")
+					return err
+				}
+				for _, it := range items {
+					if _, err := fmt.Fprintf(app.Stdout, "%s [%s] conf=%.2f title=%q content=%q\n",
+						it.ID, it.Category, it.Confidence, it.Title, it.Content); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			if approveID != "" || rejectID != "" || editID != "" {
+				targetID := approveID
+				action := "approve"
+				if rejectID != "" {
+					targetID = rejectID
+					action = "reject"
+				} else if editID != "" {
+					targetID = editID
+					action = "edit"
+				}
+
+				item, err := cs.GetRuleByID(cmd.Context(), targetID)
+				if errors.Is(err, store.ErrNotFound) {
+					return WrapExitError(1, fmt.Errorf("review item %q not found", targetID))
+				}
+				if err != nil {
+					return WrapExitError(1, err)
+				}
+				if item.Status != "pending_review" {
+					return NewExitError(1, fmt.Sprintf("item %q is not pending_review (status=%s)", targetID, item.Status))
+				}
+				if err := pipeline.ResolveReviewItem(cmd.Context(), cs, item, action, editContent); err != nil {
+					return WrapExitError(1, err)
+				}
+				if app.JSONMode {
+					return WriteJSON(app.Stdout, map[string]any{"id": targetID, "action": action, "status": "ok"})
+				}
+				_, err = fmt.Fprintf(app.Stdout, "id=%s action=%s status=ok\n", targetID, action)
+				return err
+			}
+
+			res, err := pipeline.RunInteractiveReview(cmd.Context(), cs, app.Stdin, app.Stdout)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, res)
+			}
+			_, err = fmt.Fprintf(app.Stdout, "pending=%d approved=%d edited=%d rejected=%d skipped=%d\n",
+				res.Pending, res.Approved, res.Edited, res.Rejected, res.Skipped)
+			return err
+		},
+	}
+
+	cmd.Flags().BoolVar(&listFlag, "list", false, "List pending_review items")
+	cmd.Flags().StringVar(&approveID, "approve", "", "Approve a pending_review item by ID")
+	cmd.Flags().StringVar(&rejectID, "reject", "", "Reject a pending_review item by ID")
+	cmd.Flags().StringVar(&editID, "edit", "", "Edit and approve a pending_review item by ID")
+	cmd.Flags().StringVar(&editContent, "content", "", "Edited content/summary for --edit")
+	return cmd
+}

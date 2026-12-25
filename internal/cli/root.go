@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/danny/agent-cortex/internal/config"
+	"github.com/danny/agent-cortex/internal/pipeline"
 	"github.com/danny/agent-cortex/internal/store"
 	"github.com/danny/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
@@ -31,6 +32,8 @@ type App struct {
 	Keyring   vault.Keyring
 	TTY       vault.TTYPrompt
 	Clipboard vault.Clipboard
+	CmdRunner pipeline.CmdRunner
+	HomeDir   string
 }
 
 func (a *App) keyring() vault.Keyring {

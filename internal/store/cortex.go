@@ -967,3 +967,182 @@ func truncateTitle(s string, maxLen int) string {
 	}
 	return string(runes[:maxLen-3]) + "..."
 }
+
+// FindActiveRuleByKey looks up an active (non-deleted) rule matching (category, LOWER(title), scope).
+func (s *CortexStore) FindActiveRuleByKey(ctx context.Context, category, title, scope string) (*Rule, error) {
+	var r Rule
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND category = ?
+  AND LOWER(title) = LOWER(?)
+  AND scope = ?
+ORDER BY updated_at DESC
+LIMIT 1`, category, strings.TrimSpace(title), strings.TrimSpace(scope)).Scan(
+		&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// FindRuleByIDOrTitle looks up an active non-internal rule by ID or case-insensitive title.
+func (s *CortexStore) FindRuleByIDOrTitle(ctx context.Context, idOrTitle string) (*Rule, error) {
+	q := strings.TrimSpace(idOrTitle)
+	if q == "" {
+		return nil, ErrNotFound
+	}
+	var r Rule
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND category NOT IN ('entity_review', 'refinement_review')
+  AND (id = ? OR LOWER(title) = LOWER(?))
+ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC
+LIMIT 1`, q, q, q).Scan(
+		&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// GetRuleByID returns any non-deleted rule by ID (including internal review rows).
+func (s *CortexStore) GetRuleByID(ctx context.Context, id string) (*Rule, error) {
+	var r Rule
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE id = ? AND deleted_at IS NULL`, strings.TrimSpace(id)).Scan(
+		&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// ListPendingReview returns all non-deleted pending_review rows including entity_review and refinement_review.
+func (s *CortexStore) ListPendingReview(ctx context.Context) ([]Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL AND status = 'pending_review'
+ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Rule{}
+	for rows.Next() {
+		var r Rule
+		if err := rows.Scan(&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpdateRule updates a rule's fields and refreshes cortex_fts transactionally.
+func (s *CortexStore) UpdateRule(ctx context.Context, id, title, content, scope, status, source string, confidence *float64) (*Rule, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cur Rule
+	err = tx.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules WHERE id = ? AND deleted_at IS NULL`, id).Scan(
+		&cur.ID, &cur.Category, &cur.Title, &cur.Content, &cur.Scope, &cur.Confidence, &cur.Source, &cur.Status, &cur.DeviceID, &cur.CreatedAt, &cur.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(title) != "" {
+		cur.Title = strings.TrimSpace(title)
+	}
+	if strings.TrimSpace(content) != "" {
+		cur.Content = strings.TrimSpace(content)
+	}
+	if strings.TrimSpace(scope) != "" {
+		cur.Scope = strings.TrimSpace(scope)
+	}
+	if strings.TrimSpace(status) != "" {
+		cur.Status = strings.TrimSpace(status)
+	}
+	if strings.TrimSpace(source) != "" {
+		cur.Source = strings.TrimSpace(source)
+	}
+	if confidence != nil {
+		cur.Confidence = *confidence
+	}
+	cur.UpdatedAt = NowUTC()
+	cur.DeviceID = s.deviceID
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE rules
+SET title = ?, content = ?, scope = ?, confidence = ?, source = ?, status = ?, device_id = ?, updated_at = ?
+WHERE id = ?`,
+		cur.Title, cur.Content, cur.Scope, cur.Confidence, cur.Source, cur.Status, cur.DeviceID, cur.UpdatedAt, cur.ID); err != nil {
+		return nil, err
+	}
+	if err := syncRuleFTSTx(ctx, tx, cur.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &cur, nil
+}
+
+// SoftDeleteRuleByID soft-deletes any rule (including internal review rows) by exact ID.
+func (s *CortexStore) SoftDeleteRuleByID(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := NowUTC()
+	res, err := tx.ExecContext(ctx, `
+UPDATE rules SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE id = ? AND deleted_at IS NULL`, now, now, s.deviceID, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	if err := syncRuleFTSTx(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// OptimizeFTS optimizes the cortex_fts index.
+func (s *CortexStore) OptimizeFTS(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO cortex_fts(cortex_fts) VALUES('optimize')`)
+	return err
+}
