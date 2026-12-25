@@ -1,0 +1,969 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// CortexStore wraps cortex.db with WAL mode, foreign keys, FTS5, and soft-delete tombstones.
+type CortexStore struct {
+	db       *sql.DB
+	path     string
+	deviceID string
+}
+
+// OpenCortex opens or initializes <dataDir>/cortex.db and runs schema migrations.
+func OpenCortex(dataDir string) (*CortexStore, error) {
+	deviceID, err := EnsureDeviceID(dataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	dbPath := filepath.Join(dataDir, "cortex.db")
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open cortex.db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping cortex.db: %w", err)
+	}
+	if err := runMigrations(ctx, db, cortexMigrations); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate cortex.db: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sync_meta(key, value) VALUES('device_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, deviceID); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("cache device_id in sync_meta: %w", err)
+	}
+	_ = os.Chmod(dbPath, 0o600)
+
+	return &CortexStore{
+		db:       db,
+		path:     dbPath,
+		deviceID: deviceID,
+	}, nil
+}
+
+func (s *CortexStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *CortexStore) DB() *sql.DB { return s.db }
+func (s *CortexStore) Path() string { return s.path }
+func (s *CortexStore) DeviceID() string { return s.deviceID }
+
+func (s *CortexStore) SetSyncMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *CortexStore) GetSyncMeta(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM sync_meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+// SetEntity creates, updates, or resurrects an entity by canonical_name, merges attributes,
+// upserts aliases, and updates cortex_fts within a single transaction.
+func (s *CortexStore) SetEntity(ctx context.Context, in SetEntityInput) (*EntityDetail, error) {
+	name := strings.TrimSpace(in.CanonicalName)
+	if name == "" {
+		return nil, errors.New("canonical_name must not be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := NowUTC()
+	source := strings.TrimSpace(in.Source)
+	if source == "" {
+		source = "user_direct"
+	}
+
+	var (
+		entityID    string
+		existingTyp string
+		existingSum string
+		existingRaw string
+		existingCnf float64
+		createdAt   string
+		found       bool
+	)
+	err = tx.QueryRowContext(ctx, `
+SELECT id, type, summary, attributes, confidence, created_at
+FROM entities
+WHERE LOWER(canonical_name) = LOWER(?)
+LIMIT 1`, name).Scan(&entityID, &existingTyp, &existingSum, &existingRaw, &existingCnf, &createdAt)
+	if err == nil {
+		found = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	attrs := make(map[string]string)
+	if found && existingRaw != "" {
+		_ = json.Unmarshal([]byte(existingRaw), &attrs)
+	}
+	for k, v := range in.Attributes {
+		attrs[k] = v
+	}
+	attrsJSON, err := json.Marshal(attrs)
+	if err != nil {
+		return nil, fmt.Errorf("marshal entity attributes: %w", err)
+	}
+
+	typ := strings.TrimSpace(in.Type)
+	if typ == "" {
+		if found && existingTyp != "" {
+			typ = existingTyp
+		} else {
+			typ = "concept"
+		}
+	}
+
+	summary := existingSum
+	if in.Summary != nil {
+		summary = *in.Summary
+	}
+
+	conf := 1.0
+	if in.Confidence != nil {
+		conf = *in.Confidence
+	} else if found && source != "user_direct" {
+		conf = existingCnf
+	}
+
+	if !found {
+		entityID = NewULID()
+		createdAt = now
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO entities(id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+			entityID, name, typ, summary, string(attrsJSON), conf, source, s.deviceID, createdAt, now); err != nil {
+			return nil, fmt.Errorf("insert entity: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE entities
+SET canonical_name = ?, type = ?, summary = ?, attributes = ?, confidence = ?, source = ?, device_id = ?, updated_at = ?, deleted_at = NULL
+WHERE id = ?`,
+			name, typ, summary, string(attrsJSON), conf, source, s.deviceID, now, entityID); err != nil {
+			return nil, fmt.Errorf("update entity: %w", err)
+		}
+	}
+
+	for _, rawAlias := range in.Aliases {
+		alias := strings.TrimSpace(rawAlias)
+		if alias == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
+VALUES(?, ?, ?, ?, NULL)
+ON CONFLICT(alias) DO UPDATE SET
+    entity_id = excluded.entity_id,
+    updated_at = excluded.updated_at,
+    device_id = excluded.device_id,
+    deleted_at = NULL`,
+			alias, entityID, now, s.deviceID); err != nil {
+			return nil, fmt.Errorf("upsert entity alias %q: %w", alias, err)
+		}
+	}
+
+	if err := syncEntityFTSTx(ctx, tx, entityID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetEntityByID(ctx, entityID)
+}
+
+// GetEntity resolves an active entity by canonical_name or alias (case-insensitive).
+func (s *CortexStore) GetEntity(ctx context.Context, nameOrAlias string) (*EntityDetail, error) {
+	q := strings.TrimSpace(nameOrAlias)
+	if q == "" {
+		return nil, ErrNotFound
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, `
+SELECT id FROM entities
+WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL
+LIMIT 1`, q).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, `
+SELECT e.id
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
+LIMIT 1`, q).Scan(&id)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetEntityByID(ctx, id)
+}
+
+// GetEntityByID returns an active entity and its active aliases and relations.
+func (s *CortexStore) GetEntityByID(ctx context.Context, id string) (*EntityDetail, error) {
+	var (
+		e       Entity
+		attrRaw string
+		delAt   sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at
+FROM entities
+WHERE id = ? AND deleted_at IS NULL`, id).Scan(
+		&e.ID, &e.CanonicalName, &e.Type, &e.Summary, &attrRaw, &e.Confidence,
+		&e.Source, &e.DeviceID, &e.CreatedAt, &e.UpdatedAt, &delAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if delAt.Valid {
+		e.DeletedAt = &delAt.String
+	}
+	e.Attributes = make(map[string]string)
+	if attrRaw != "" {
+		_ = json.Unmarshal([]byte(attrRaw), &e.Attributes)
+	}
+
+	aliasRows, err := s.db.QueryContext(ctx, `
+SELECT alias FROM entity_aliases
+WHERE entity_id = ? AND deleted_at IS NULL
+ORDER BY alias ASC`, e.ID)
+	if err != nil {
+		return nil, err
+	}
+	aliases := []string{}
+	for aliasRows.Next() {
+		var a string
+		if err := aliasRows.Scan(&a); err != nil {
+			_ = aliasRows.Close()
+			return nil, err
+		}
+		aliases = append(aliases, a)
+	}
+	if err := aliasRows.Err(); err != nil {
+		_ = aliasRows.Close()
+		return nil, err
+	}
+	_ = aliasRows.Close()
+
+	relRows, err := s.db.QueryContext(ctx, `
+SELECT id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at
+FROM relations
+WHERE (from_entity_id = ? OR to_entity_id = ?) AND deleted_at IS NULL
+ORDER BY updated_at DESC`, e.ID, e.ID)
+	if err != nil {
+		return nil, err
+	}
+	relations := []Relation{}
+	for relRows.Next() {
+		var (
+			r       Relation
+			metaRaw string
+			rDel    sql.NullString
+		)
+		if err := relRows.Scan(&r.ID, &r.FromEntityID, &r.RelationType, &r.ToEntityID, &metaRaw, &r.DeviceID, &r.UpdatedAt, &rDel); err != nil {
+			_ = relRows.Close()
+			return nil, err
+		}
+		if rDel.Valid {
+			r.DeletedAt = &rDel.String
+		}
+		r.Metadata = make(map[string]any)
+		if metaRaw != "" {
+			_ = json.Unmarshal([]byte(metaRaw), &r.Metadata)
+		}
+		relations = append(relations, r)
+	}
+	if err := relRows.Err(); err != nil {
+		_ = relRows.Close()
+		return nil, err
+	}
+	_ = relRows.Close()
+
+	return &EntityDetail{
+		Entity:    e,
+		Aliases:   aliases,
+		Relations: relations,
+	}, nil
+}
+
+// ListEntities returns all active entities optionally filtered by type.
+func (s *CortexStore) ListEntities(ctx context.Context, entityType string) ([]Entity, error) {
+	query := `
+SELECT id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at
+FROM entities
+WHERE deleted_at IS NULL`
+	var args []any
+	if strings.TrimSpace(entityType) != "" {
+		query += ` AND type = ?`
+		args = append(args, strings.TrimSpace(entityType))
+	}
+	query += ` ORDER BY canonical_name ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Entity{}
+	for rows.Next() {
+		var (
+			e       Entity
+			attrRaw string
+		)
+		if err := rows.Scan(&e.ID, &e.CanonicalName, &e.Type, &e.Summary, &attrRaw, &e.Confidence, &e.Source, &e.DeviceID, &e.CreatedAt, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		e.Attributes = make(map[string]string)
+		if attrRaw != "" {
+			_ = json.Unmarshal([]byte(attrRaw), &e.Attributes)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// DeleteEntity soft-deletes an entity, its aliases, and its relations, and removes it from cortex_fts.
+func (s *CortexStore) DeleteEntity(ctx context.Context, name string) error {
+	q := strings.TrimSpace(name)
+	if q == "" {
+		return ErrNotFound
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var entityID string
+	err = tx.QueryRowContext(ctx, `
+SELECT id FROM entities
+WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL
+LIMIT 1`, q).Scan(&entityID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	now := NowUTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE entities SET deleted_at = ?, updated_at = ?, device_id = ? WHERE id = ?`, now, now, s.deviceID, entityID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE entity_aliases SET deleted_at = ?, updated_at = ?, device_id = ? WHERE entity_id = ? AND deleted_at IS NULL`, now, now, s.deviceID, entityID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE relations SET deleted_at = ?, updated_at = ?, device_id = ? WHERE (from_entity_id = ? OR to_entity_id = ?) AND deleted_at IS NULL`, now, now, s.deviceID, entityID, entityID); err != nil {
+		return err
+	}
+	if err := syncEntityFTSTx(ctx, tx, entityID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AddRule inserts a rule and indexes it into cortex_fts if active and non-internal.
+func (s *CortexStore) AddRule(ctx context.Context, in AddRuleInput) (*Rule, error) {
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return nil, errors.New("rule content must not be empty")
+	}
+	category := strings.TrimSpace(in.Category)
+	if category == "" {
+		category = "general"
+	}
+	scope := strings.TrimSpace(in.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	source := strings.TrimSpace(in.Source)
+	if source == "" {
+		source = "user_direct"
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = "active"
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = truncateTitle(content, 60)
+	}
+	conf := 1.0
+	if in.Confidence != nil {
+		conf = *in.Confidence
+	}
+
+	now := NowUTC()
+	id := NewULID()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		id, category, title, content, scope, conf, source, status, s.deviceID, now, now); err != nil {
+		return nil, fmt.Errorf("insert rule: %w", err)
+	}
+	if err := syncRuleFTSTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &Rule{
+		ID:         id,
+		Category:   category,
+		Title:      title,
+		Content:    content,
+		Scope:      scope,
+		Confidence: conf,
+		Source:     source,
+		Status:     status,
+		DeviceID:   s.deviceID,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}, nil
+}
+
+// ListRules returns active (non-deleted) rules, excluding internal review categories.
+func (s *CortexStore) ListRules(ctx context.Context, scope, status string) ([]Rule, error) {
+	query := `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND category NOT IN ('entity_review', 'refinement_review')`
+	var args []any
+	if strings.TrimSpace(scope) != "" {
+		query += ` AND scope = ?`
+		args = append(args, strings.TrimSpace(scope))
+	}
+	st := strings.TrimSpace(status)
+	if st != "" && st != "all" {
+		query += ` AND status = ?`
+		args = append(args, st)
+	}
+	query += ` ORDER BY updated_at DESC, id DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Rule{}
+	for rows.Next() {
+		var r Rule
+		if err := rows.Scan(&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRule soft-deletes a rule by ID or case-insensitive title and removes it from cortex_fts.
+func (s *CortexStore) DeleteRule(ctx context.Context, idOrTitle string) error {
+	q := strings.TrimSpace(idOrTitle)
+	if q == "" {
+		return ErrNotFound
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ruleID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM rules WHERE id = ? AND deleted_at IS NULL LIMIT 1`, q).Scan(&ruleID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `
+SELECT id FROM rules
+WHERE LOWER(title) = LOWER(?) AND deleted_at IS NULL AND category NOT IN ('entity_review', 'refinement_review')
+ORDER BY updated_at DESC
+LIMIT 1`, q).Scan(&ruleID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	now := NowUTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE rules SET deleted_at = ?, updated_at = ?, device_id = ? WHERE id = ?`, now, now, s.deviceID, ruleID); err != nil {
+		return err
+	}
+	if err := syncRuleFTSTx(ctx, tx, ruleID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Recall searches active entities and rules using exact canonical_name/alias boost (score=1000)
+// combined with sanitized FTS5 BM25 matching.
+func (s *CortexStore) Recall(ctx context.Context, query, recordType string, limit int) ([]RecallResult, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rt := strings.TrimSpace(recordType)
+	if rt == "" {
+		rt = "all"
+	}
+	if rt != "all" && rt != "entity" && rt != "rule" {
+		return nil, fmt.Errorf("invalid recall type %q", rt)
+	}
+
+	type key struct {
+		rt string
+		id string
+	}
+	best := make(map[key]RecallResult)
+	put := func(r RecallResult) {
+		k := key{rt: r.RecordType, id: r.RecordID}
+		if prev, ok := best[k]; !ok || r.Score > prev.Score {
+			best[k] = r
+		}
+	}
+
+	trimmed := strings.TrimSpace(query)
+	if trimmed != "" && (rt == "all" || rt == "entity") {
+		rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT e.id, e.canonical_name, e.type, e.summary, e.attributes, e.source
+FROM entities e
+LEFT JOIN entity_aliases a ON a.entity_id = e.id AND a.deleted_at IS NULL
+WHERE e.deleted_at IS NULL
+  AND (LOWER(e.canonical_name) = LOWER(?) OR LOWER(a.alias) = LOWER(?))`, trimmed, trimmed)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var (
+				id, name, typ, sum, attrRaw, src string
+			)
+			if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			attrs := map[string]string{}
+			if attrRaw != "" {
+				_ = json.Unmarshal([]byte(attrRaw), &attrs)
+			}
+			put(RecallResult{
+				RecordType: "entity",
+				RecordID:   id,
+				Title:      name,
+				Subtitle:   typ,
+				Snippet:    sum,
+				Score:      1000.0,
+				Source:     src,
+				Attributes: attrs,
+			})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	_, quotedTokens := SanitizeFTSTokens(query)
+	if len(quotedTokens) > 0 {
+		matchExpr := strings.Join(quotedTokens, " OR ")
+
+		if rt == "all" || rt == "entity" {
+			rows, err := s.db.QueryContext(ctx, `
+SELECT e.id, e.canonical_name, e.type, e.summary, e.attributes, e.source, (-bm25(cortex_fts)) AS score
+FROM cortex_fts
+JOIN entities e ON e.id = cortex_fts.record_id
+WHERE cortex_fts MATCH ?
+  AND cortex_fts.record_type = 'entity'
+  AND e.deleted_at IS NULL`, matchExpr)
+			if err != nil {
+				return nil, fmt.Errorf("fts entity recall: %w", err)
+			}
+			for rows.Next() {
+				var (
+					id, name, typ, sum, attrRaw, src string
+					score                            float64
+				)
+				if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src, &score); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				attrs := map[string]string{}
+				if attrRaw != "" {
+					_ = json.Unmarshal([]byte(attrRaw), &attrs)
+				}
+				put(RecallResult{
+					RecordType: "entity",
+					RecordID:   id,
+					Title:      name,
+					Subtitle:   typ,
+					Snippet:    sum,
+					Score:      score,
+					Source:     src,
+					Attributes: attrs,
+				})
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+		}
+
+		if rt == "all" || rt == "rule" {
+			rows, err := s.db.QueryContext(ctx, `
+SELECT r.id, r.title, r.category || '/' || r.scope, r.content, r.source, (-bm25(cortex_fts)) AS score
+FROM cortex_fts
+JOIN rules r ON r.id = cortex_fts.record_id
+WHERE cortex_fts MATCH ?
+  AND cortex_fts.record_type = 'rule'
+  AND r.deleted_at IS NULL
+  AND r.status = 'active'
+  AND r.category NOT IN ('entity_review', 'refinement_review')`, matchExpr)
+			if err != nil {
+				return nil, fmt.Errorf("fts rule recall: %w", err)
+			}
+			for rows.Next() {
+				var (
+					id, title, sub, content, src string
+					score                        float64
+				)
+				if err := rows.Scan(&id, &title, &sub, &content, &src, &score); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				put(RecallResult{
+					RecordType: "rule",
+					RecordID:   id,
+					Title:      title,
+					Subtitle:   sub,
+					Snippet:    content,
+					Score:      score,
+					Source:     src,
+				})
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+		}
+	}
+
+	results := make([]RecallResult, 0, len(best))
+	for _, r := range best {
+		results = append(results, r)
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		if results[i].Title != results[j].Title {
+			return results[i].Title < results[j].Title
+		}
+		return results[i].RecordID < results[j].RecordID
+	})
+	if len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
+}
+
+// IndexStats returns compact manifest counts and summaries for cortex index.
+func (s *CortexStore) IndexStats(ctx context.Context, staging *StagingStore, vaultPath string) (*IndexStats, error) {
+	stats := &IndexStats{
+		EntityTypes: make(map[string]int),
+		TopRules:    []string{},
+		DeviceID:    s.deviceID,
+	}
+
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM entities WHERE deleted_at IS NULL`).Scan(&stats.EntitiesActive); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM rules
+WHERE deleted_at IS NULL AND status = 'active' AND category NOT IN ('entity_review', 'refinement_review')`).Scan(&stats.RulesActive); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM rules
+WHERE deleted_at IS NULL AND status = 'pending_review'`).Scan(&stats.PendingReview); err != nil {
+		return nil, err
+	}
+
+	typeRows, err := s.db.QueryContext(ctx, `SELECT type, COUNT(*) FROM entities WHERE deleted_at IS NULL GROUP BY type ORDER BY COUNT(*) DESC, type ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for typeRows.Next() {
+		var t string
+		var cnt int
+		if err := typeRows.Scan(&t, &cnt); err != nil {
+			_ = typeRows.Close()
+			return nil, err
+		}
+		stats.EntityTypes[t] = cnt
+	}
+	if err := typeRows.Err(); err != nil {
+		_ = typeRows.Close()
+		return nil, err
+	}
+	_ = typeRows.Close()
+
+	ruleRows, err := s.db.QueryContext(ctx, `
+SELECT title FROM rules
+WHERE deleted_at IS NULL AND status = 'active' AND category NOT IN ('entity_review', 'refinement_review')
+ORDER BY confidence DESC, updated_at DESC
+LIMIT 3`)
+	if err != nil {
+		return nil, err
+	}
+	for ruleRows.Next() {
+		var title string
+		if err := ruleRows.Scan(&title); err != nil {
+			_ = ruleRows.Close()
+			return nil, err
+		}
+		stats.TopRules = append(stats.TopRules, title)
+	}
+	if err := ruleRows.Err(); err != nil {
+		_ = ruleRows.Close()
+		return nil, err
+	}
+	_ = ruleRows.Close()
+
+	if v, ok, err := s.GetSyncMeta(ctx, "last_digest_at"); err == nil && ok {
+		stats.LastDigestAt = v
+	}
+	if v, ok, err := s.GetSyncMeta(ctx, "last_pull_at"); err == nil && ok {
+		stats.LastPullAt = v
+	}
+
+	if staging != nil {
+		tot, unproc, err := staging.Stats(ctx)
+		if err != nil {
+			return nil, err
+		}
+		stats.StagingTotal = tot
+		stats.StagingUnprocessed = unproc
+	}
+
+	if vaultPath != "" {
+		if _, err := os.Stat(vaultPath); err == nil {
+			stats.VaultExists = true
+		}
+	}
+
+	return stats, nil
+}
+
+// RebuildCortexFTS truncates cortex_fts and rebuilds it from active entities and active non-internal rules.
+func (s *CortexStore) RebuildCortexFTS(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts`); err != nil {
+		return err
+	}
+
+	entRows, err := tx.QueryContext(ctx, `SELECT id FROM entities WHERE deleted_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	var entIDs []string
+	for entRows.Next() {
+		var id string
+		if err := entRows.Scan(&id); err != nil {
+			_ = entRows.Close()
+			return err
+		}
+		entIDs = append(entIDs, id)
+	}
+	if err := entRows.Err(); err != nil {
+		_ = entRows.Close()
+		return err
+	}
+	_ = entRows.Close()
+
+	for _, id := range entIDs {
+		if err := syncEntityFTSTx(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+
+	ruleRows, err := tx.QueryContext(ctx, `
+SELECT id FROM rules
+WHERE deleted_at IS NULL AND status = 'active' AND category NOT IN ('entity_review', 'refinement_review')`)
+	if err != nil {
+		return err
+	}
+	var ruleIDs []string
+	for ruleRows.Next() {
+		var id string
+		if err := ruleRows.Scan(&id); err != nil {
+			_ = ruleRows.Close()
+			return err
+		}
+		ruleIDs = append(ruleIDs, id)
+	}
+	if err := ruleRows.Err(); err != nil {
+		_ = ruleRows.Close()
+		return err
+	}
+	_ = ruleRows.Close()
+
+	for _, id := range ruleIDs {
+		if err := syncRuleFTSTx(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func syncEntityFTSTx(ctx context.Context, tx *sql.Tx, entityID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts WHERE record_id = ? AND record_type = 'entity'`, entityID); err != nil {
+		return err
+	}
+	var (
+		name, typ, sum, attrRaw string
+		delAt                   sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+SELECT canonical_name, type, summary, attributes, deleted_at
+FROM entities WHERE id = ?`, entityID).Scan(&name, &typ, &sum, &attrRaw, &delAt)
+	if errors.Is(err, sql.ErrNoRows) || delAt.Valid {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	attrs := map[string]string{}
+	if attrRaw != "" {
+		_ = json.Unmarshal([]byte(attrRaw), &attrs)
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var attrParts []string
+	for _, k := range keys {
+		attrParts = append(attrParts, k+"="+attrs[k])
+	}
+	body := strings.TrimSpace(sum + " " + strings.Join(attrParts, " "))
+
+	aliasRows, err := tx.QueryContext(ctx, `SELECT alias FROM entity_aliases WHERE entity_id = ? AND deleted_at IS NULL ORDER BY alias ASC`, entityID)
+	if err != nil {
+		return err
+	}
+	tags := []string{typ}
+	for aliasRows.Next() {
+		var a string
+		if err := aliasRows.Scan(&a); err != nil {
+			_ = aliasRows.Close()
+			return err
+		}
+		tags = append(tags, a)
+	}
+	if err := aliasRows.Err(); err != nil {
+		_ = aliasRows.Close()
+		return err
+	}
+	_ = aliasRows.Close()
+
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO cortex_fts(record_id, record_type, title, body, tags)
+VALUES(?, 'entity', ?, ?, ?)`, entityID, name, body, strings.Join(tags, " "))
+	return err
+}
+
+func syncRuleFTSTx(ctx context.Context, tx *sql.Tx, ruleID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts WHERE record_id = ? AND record_type = 'rule'`, ruleID); err != nil {
+		return err
+	}
+	var (
+		cat, title, content, scope, status string
+		delAt                              sql.NullString
+	)
+	err := tx.QueryRowContext(ctx, `
+SELECT category, title, content, scope, status, deleted_at
+FROM rules WHERE id = ?`, ruleID).Scan(&cat, &title, &content, &scope, &status, &delAt)
+	if errors.Is(err, sql.ErrNoRows) || delAt.Valid {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if status != "active" || IsInternalReviewCategory(cat) {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO cortex_fts(record_id, record_type, title, body, tags)
+VALUES(?, 'rule', ?, ?, ?)`, ruleID, title, content, cat+" "+scope)
+	return err
+}
+
+func truncateTitle(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen-3]) + "..."
+}

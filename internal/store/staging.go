@@ -1,0 +1,315 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// StagingStore wraps local-only staging.db for raw conversation turns and FTS5 log search.
+type StagingStore struct {
+	db   *sql.DB
+	path string
+}
+
+// OpenStaging opens or initializes <dataDir>/staging.db and runs schema migrations.
+func OpenStaging(dataDir string) (*StagingStore, error) {
+	if err := EnsureDataDir(dataDir); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(dataDir, "staging.db")
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open staging.db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping staging.db: %w", err)
+	}
+	if err := runMigrations(ctx, db, stagingMigrations); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate staging.db: %w", err)
+	}
+	_ = os.Chmod(dbPath, 0o600)
+
+	return &StagingStore{db: db, path: dbPath}, nil
+}
+
+func (s *StagingStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *StagingStore) DB() *sql.DB { return s.db }
+func (s *StagingStore) Path() string { return s.path }
+
+// IngestChunks upserts the session and inserts chunks + chunks_fts transactionally.
+// When input.TurnIndex <= 0, turn_index auto-increments from the session's current max.
+// When input.ExitCode is nil, SQL NULL is stored.
+func (s *StagingStore) IngestChunks(ctx context.Context, sessionID, harness, workspace string, inputs []ChunkInput) ([]Chunk, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	harness = strings.TrimSpace(harness)
+	if sessionID == "" {
+		return nil, errors.New("session_id must not be empty")
+	}
+	if harness == "" {
+		return nil, errors.New("harness must not be empty")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := NowUTC()
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO sessions(id, harness, workspace, started_at, updated_at)
+VALUES(?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    harness = excluded.harness,
+    workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE sessions.workspace END,
+    updated_at = excluded.updated_at`,
+		sessionID, harness, strings.TrimSpace(workspace), now, now); err != nil {
+		return nil, fmt.Errorf("upsert session: %w", err)
+	}
+
+	var maxTurn int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(turn_index), 0) FROM chunks WHERE session_id = ?`, sessionID).Scan(&maxTurn); err != nil {
+		return nil, err
+	}
+
+	out := make([]Chunk, 0, len(inputs))
+	for _, in := range inputs {
+		turn := in.TurnIndex
+		if turn <= 0 {
+			maxTurn++
+			turn = maxTurn
+		} else if turn > maxTurn {
+			maxTurn = turn
+		}
+
+		role := strings.TrimSpace(in.Role)
+		if role == "" {
+			role = "user"
+		}
+		toolName := strings.TrimSpace(in.ToolName)
+		hash := ContentHash(role, toolName, in.Content)
+		id := NewULID()
+		createdAt := NowUTC()
+
+		var exitArg any
+		var exitCopy *int
+		if in.ExitCode != nil {
+			exitArg = *in.ExitCode
+			v := *in.ExitCode
+			exitCopy = &v
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO chunks(id, session_id, turn_index, role, content, tool_name, exit_code, content_hash, processed, created_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+			id, sessionID, turn, role, in.Content, toolName, exitArg, hash, createdAt); err != nil {
+			return nil, fmt.Errorf("insert chunk: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO chunks_fts(chunk_id, session_id, harness, content)
+VALUES(?, ?, ?, ?)`,
+			id, sessionID, harness, in.Content); err != nil {
+			return nil, fmt.Errorf("insert chunks_fts: %w", err)
+		}
+
+		out = append(out, Chunk{
+			ID:          id,
+			SessionID:   sessionID,
+			TurnIndex:   turn,
+			Role:        role,
+			Content:     in.Content,
+			ToolName:    toolName,
+			ExitCode:    exitCopy,
+			ContentHash: hash,
+			Processed:   0,
+			CreatedAt:   createdAt,
+		})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SearchLog searches chunks_fts and returns pointer metadata with a <= 20-word snippet.
+// If sanitized query tokens are empty, skips FTS5 MATCH and returns an empty slice.
+func (s *StagingStore) SearchLog(ctx context.Context, query, harness string, limit int) ([]LogSearchResult, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rawTokens, quotedTokens := SanitizeFTSTokens(query)
+	if len(quotedTokens) == 0 {
+		return []LogSearchResult{}, nil
+	}
+	matchExpr := strings.Join(quotedTokens, " OR ")
+
+	q := `
+SELECT c.id, c.session_id, f.harness, c.turn_index, c.role, c.exit_code, c.created_at, c.content
+FROM chunks_fts f
+JOIN chunks c ON c.id = f.chunk_id
+WHERE chunks_fts MATCH ?`
+	args := []any{matchExpr}
+	if h := strings.TrimSpace(harness); h != "" {
+		q += ` AND f.harness = ?`
+		args = append(args, h)
+	}
+	q += ` ORDER BY bm25(chunks_fts) ASC, c.created_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search chunks_fts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	results := []LogSearchResult{}
+	for rows.Next() {
+		var (
+			r       LogSearchResult
+			exitVal sql.NullInt64
+			content string
+		)
+		if err := rows.Scan(&r.ChunkID, &r.SessionID, &r.Harness, &r.TurnIndex, &r.Role, &exitVal, &r.CreatedAt, &content); err != nil {
+			return nil, err
+		}
+		if exitVal.Valid {
+			v := int(exitVal.Int64)
+			r.ExitCode = &v
+		}
+		r.Snippet = makeSnippet(content, rawTokens, 20)
+		results = append(results, r)
+	}
+	return results, rows.Err()
+}
+
+// SliceLog returns chunks in the same session within [target-window, target+window] ordered by turn_index ASC.
+func (s *StagingStore) SliceLog(ctx context.Context, chunkID string, window int) ([]Chunk, error) {
+	if window < 0 {
+		window = 0
+	}
+	var sessionID string
+	var targetTurn int
+	err := s.db.QueryRowContext(ctx, `SELECT session_id, turn_index FROM chunks WHERE id = ?`, strings.TrimSpace(chunkID)).Scan(&sessionID, &targetTurn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	low := targetTurn - window
+	high := targetTurn + window
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, session_id, turn_index, role, content, tool_name, exit_code, content_hash, processed, created_at
+FROM chunks
+WHERE session_id = ? AND turn_index BETWEEN ? AND ?
+ORDER BY turn_index ASC, created_at ASC`, sessionID, low, high)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Chunk{}
+	for rows.Next() {
+		var (
+			c       Chunk
+			exitVal sql.NullInt64
+		)
+		if err := rows.Scan(&c.ID, &c.SessionID, &c.TurnIndex, &c.Role, &c.Content, &c.ToolName, &exitVal, &c.ContentHash, &c.Processed, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		if exitVal.Valid {
+			v := int(exitVal.Int64)
+			c.ExitCode = &v
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Stats returns total and unprocessed chunk counts.
+func (s *StagingStore) Stats(ctx context.Context) (total int, unprocessed int, err error) {
+	err = s.db.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END), 0)
+FROM chunks`).Scan(&total, &unprocessed)
+	return total, unprocessed, err
+}
+
+func makeSnippet(content string, tokens []string, maxWords int) string {
+	if maxWords <= 0 {
+		return ""
+	}
+	words := strings.Fields(content)
+	if len(words) == 0 {
+		return ""
+	}
+
+	matchIdx := 0
+	found := false
+	lowerTokens := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		lowerTokens = append(lowerTokens, strings.ToLower(t))
+	}
+	for i, w := range words {
+		lw := strings.ToLower(w)
+		for _, tok := range lowerTokens {
+			if strings.Contains(lw, tok) {
+				matchIdx = i
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+
+	start := 0
+	if found && len(words) > maxWords {
+		start = matchIdx - maxWords/4
+		if start < 0 {
+			start = 0
+		}
+		if start+maxWords > len(words) {
+			start = len(words) - maxWords
+		}
+	}
+	end := start + maxWords
+	if end > len(words) {
+		end = len(words)
+	}
+
+	slice := make([]string, end-start)
+	copy(slice, words[start:end])
+	if start > 0 {
+		slice[0] = "..." + slice[0]
+	}
+	if end < len(words) {
+		slice[len(slice)-1] = slice[len(slice)-1] + "..."
+	}
+	return strings.Join(slice, " ")
+}

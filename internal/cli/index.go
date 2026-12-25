@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/danny/agent-cortex/internal/store"
+	"github.com/spf13/cobra"
+)
+
+func newIndexCmd(app *App) *cobra.Command {
+	return &cobra.Command{
+		Use:   "index",
+		Short: "Show compact memory manifest (<200 tokens)",
+		Args:  UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cs, err := app.OpenCortex()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = cs.Close() }()
+
+			ss, err := app.OpenStaging()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = ss.Close() }()
+
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			stats, err := cs.IndexStats(cmd.Context(), ss, vaultPath)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, stats)
+			}
+
+			out := formatCompactIndex(stats)
+			_, err = fmt.Fprint(app.Stdout, out)
+			return err
+		},
+	}
+}
+
+func formatCompactIndex(s *store.IndexStats) string {
+	vaultState := "absent"
+	if s.VaultExists {
+		vaultState = "present"
+	}
+	digestAt := s.LastDigestAt
+	if digestAt == "" {
+		digestAt = "none"
+	}
+	pullAt := s.LastPullAt
+	if pullAt == "" {
+		pullAt = "none"
+	}
+
+	header := fmt.Sprintf(
+		"entities=%d rules=%d pending=%d staging=%d/%d vault=%s",
+		s.EntitiesActive, s.RulesActive, s.PendingReview, s.StagingUnprocessed, s.StagingTotal, vaultState,
+	)
+
+	var typeParts []string
+	if len(s.EntityTypes) > 0 {
+		keys := make([]string, 0, len(s.EntityTypes))
+		for k := range s.EntityTypes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			typeParts = append(typeParts, fmt.Sprintf("%s:%d", k, s.EntityTypes[k]))
+		}
+	}
+
+	rulesCopy := append([]string(nil), s.TopRules...)
+	for i := range rulesCopy {
+		rulesCopy[i] = truncateWordsOrChars(rulesCopy[i], 36)
+	}
+
+	build := func(tParts, rParts []string, includeSync bool) string {
+		var lines []string
+		lines = append(lines, header)
+		if len(tParts) > 0 {
+			lines = append(lines, "types="+strings.Join(tParts, ","))
+		}
+		if len(rParts) > 0 {
+			lines = append(lines, "top_rules="+strings.Join(rParts, " | "))
+		}
+		if includeSync {
+			lines = append(lines, fmt.Sprintf("digest=%s pull=%s", digestAt, pullAt))
+		}
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	out := build(typeParts, rulesCopy, true)
+	// Hard-cap strictly below 200 tokens (target <= 160).
+	for EstimateTokens(out) >= 180 && len(rulesCopy) > 0 {
+		rulesCopy = rulesCopy[:len(rulesCopy)-1]
+		out = build(typeParts, rulesCopy, true)
+	}
+	for EstimateTokens(out) >= 180 && len(typeParts) > 0 {
+		typeParts = typeParts[:len(typeParts)-1]
+		out = build(typeParts, rulesCopy, true)
+	}
+	if EstimateTokens(out) >= 180 {
+		out = build(nil, nil, false)
+	}
+	return out
+}
+
+func truncateWordsOrChars(s string, maxChars int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	return string(runes[:maxChars-3]) + "..."
+}

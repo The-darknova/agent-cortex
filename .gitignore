@@ -1,0 +1,23 @@
+# Compiled binaries & test artifacts
+/cortex
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Environment & local secrets
+.env
+.env.*
+*.enc
+device_id
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~
