@@ -21,6 +21,8 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 | `.agents/` | Project-local agent rules (`.agents/rules/`) and installable skill (`.agents/skills/agent-cortex/`) |
 | `docs/` | Engineering specification (`SPEC.md`), roadmap (`ROADMAP.md`), and ADRs (`docs/adr/`) |
 | `doc/` | Deep-dive technical references (`architecture.md`, `security.md`, `sync.md`) verified by acceptance tests |
+| `.github/workflows/` | GitHub Actions CI and cross-platform static release workflows |
+| `packaging/` | AUR (`PKGBUILD`, `.SRCINFO`) and Homebrew formula definitions |
 | `Makefile` | Unified build, lint, test, static-check, and install entrypoints |
 
 ## Toolchain & Commands

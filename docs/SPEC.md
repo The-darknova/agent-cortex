@@ -177,6 +177,9 @@ output_default = "compact"
 [harnesses]
 enabled = []
 auto_ingest = false
+capture_mode = "post_turn_hook"
+watch_dirs = []
+watch_poll_seconds = 2
 
 [pipeline]
 schedule = "0 */6 * * *"
@@ -220,13 +223,13 @@ turso_auth_token_env = "CORTEX_TURSO_TOKEN"
 Global flags: `--compact` (default), `--json`, `--config <path>` (`--compact` and `--json` are mutually exclusive).
 Exit codes: `0` success, `1` runtime/I/O error, `2` usage/validation/security-arg error, `3` policy denial (such as disallowed `allowed_bins`).
 
-- **Setup & Config**: `cortex init`, `cortex config show`, `cortex config validate`
+- **Setup & Config**: `cortex init`, `cortex config show`, `cortex config validate`, `cortex version`, `cortex completion bash|zsh|fish`
 - **Recall & Memory**: `cortex index`, `cortex recall <query>`, `cortex remember <statement>`, `cortex entity get|set|list|delete`, `cortex rule list|add|delete`
 - **Staging & Logs**: `cortex ingest`, `cortex log search <query>`, `cortex log slice <chunk_id>`
 - **Secrets & Exec Broker** (no plaintext export command exists): `cortex secret set <key>`, `cortex secret import <file.env>`, `cortex secret list`, `cortex secret delete <key>`, `cortex exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]`
 - **Consolidation & Scheduling**: `cortex digest`, `cortex review`, `cortex schedule install|uninstall|status`
 - **Multi-PC Sync**: `cortex sync push|pull|status`
-- **Harness Integration**: `cortex harness list`, `cortex harness print <name>`, `cortex harness install <name>`
+- **Harness Integration**: `cortex harness list`, `cortex harness print <name>`, `cortex harness install <name>`, `cortex harness watch`
 
 ## 6. Pipeline & Sync Behavior
 

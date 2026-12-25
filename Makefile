@@ -1,3 +1,8 @@
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -s -w -X github.com/danny/agent-cortex/internal/cli.Version=$(VERSION) -X github.com/danny/agent-cortex/internal/cli.Commit=$(COMMIT) -X github.com/danny/agent-cortex/internal/cli.BuildDate=$(DATE)
+
 .PHONY: help build test test-static lint check install clean
 
 help:
@@ -5,7 +10,7 @@ help:
 
 build: ## Build static CGO-free bin/cortex binary
 	mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/cortex ./cmd/cortex
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/cortex ./cmd/cortex
 
 test: ## Run test suite with race detector
 	go test -race -count=1 ./...

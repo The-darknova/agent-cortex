@@ -71,6 +71,25 @@ cortex harness print claude-code
 cortex harness install claude-code
 ```
 
+- Or poll local log files/directories incrementally into `staging.db` (configured via `harnesses.capture_mode = "log_watcher"` and `harnesses.watch_dirs`):
+
+```bash
+cortex harness watch --dir claude-code:~/.claude/projects --once
+cortex harness watch --dir ~/.local/share/agent-logs --poll 2s
+```
+
+## Shell Completions, Version & Packaging
+
+```bash
+cortex version
+cortex version --json
+source <(cortex completion bash)
+cortex completion zsh > "${fpath[1]}/_cortex"
+cortex completion fish | source
+```
+
+CI/release workflows and package recipes live under `.github/workflows/` (`ci.yml`, `release.yml`) and `packaging/` (`aur/PKGBUILD`, `homebrew/agent-cortex.rb`).
+
 ## Documentation
 
 - [Agent Instructions](AGENTS.md)

@@ -26,7 +26,7 @@
 - [x] Add `AGENTS.md`, thin `CLAUDE.md`/`GEMINI.md` bridges, `.editorconfig`, `.env.example`, `Makefile`, and `.agents/` rules/skill
 - [x] Add `docs/SPEC.md`, `docs/ROADMAP.md`, and `docs/adr/0001-initial-architecture.md`
 
-## Future / Post-v1 Backlog
-- [ ] Optional local `log_watcher` background mode for harnesses without post-turn hook support
-- [ ] Cobra shell completion command (`cortex completion bash|zsh|fish`)
-- [ ] Release packaging (GitHub Actions static builds, AUR PKGBUILD, Homebrew tap)
+## Phase 7: Log Watcher, Shell Completions & Release Packaging
+- [x] Local `log_watcher` mode (`internal/harness/watcher.go`, `harnesses.capture_mode`, `harnesses.watch_dirs`, `harnesses.watch_poll_seconds`, and `cortex harness watch`)
+- [x] Cobra shell completions (`cortex completion bash|zsh|fish`) and build-time version metadata (`cortex version`)
+- [x] Release packaging (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `packaging/aur/PKGBUILD`, `packaging/aur/.SRCINFO`, `packaging/homebrew/agent-cortex.rb`)

@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run full check
+        run: make check
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build static archive and shell completions
+        env:
+          GOOS_TARGET: ${{ matrix.goos }}
+          GOARCH_TARGET: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X github.com/danny/agent-cortex/internal/cli.Version=${VERSION} -X github.com/danny/agent-cortex/internal/cli.Commit=${COMMIT} -X github.com/danny/agent-cortex/internal/cli.BuildDate=${DATE}"
+
+          mkdir -p dist/pkg/completions
+          CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o dist/host-cortex ./cmd/cortex
+          ./dist/host-cortex completion bash > dist/pkg/completions/cortex.bash
+          ./dist/host-cortex completion zsh > dist/pkg/completions/_cortex
+          ./dist/host-cortex completion fish > dist/pkg/completions/cortex.fish
+
+          CGO_ENABLED=0 GOOS="${GOOS_TARGET}" GOARCH="${GOARCH_TARGET}" \
+            go build -trimpath -ldflags="${LDFLAGS}" -o dist/pkg/cortex ./cmd/cortex
+          cp README.md dist/pkg/README.md
+          cp skills/SKILL.md dist/pkg/SKILL.md
+
+          ARCHIVE="agent-cortex_${VERSION}_${GOOS_TARGET}_${GOARCH_TARGET}.tar.gz"
+          tar -C dist/pkg -czf "dist/${ARCHIVE}" cortex README.md SKILL.md completions
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-cortex-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          generate_release_notes: true

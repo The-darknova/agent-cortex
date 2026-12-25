@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run full check (lint, race tests, static tests, static build)
+        run: make check
+
+      - name: Verify static binary and CLI smoke checks
+        run: |
+          file bin/cortex
+          ! ldd bin/cortex
+          ./bin/cortex version
+          ./bin/cortex completion bash > /dev/null
+          ./bin/cortex completion zsh > /dev/null
+          ./bin/cortex completion fish > /dev/null
