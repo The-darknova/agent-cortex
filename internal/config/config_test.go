@@ -142,6 +142,8 @@ func TestValidationRules(t *testing.T) {
 	}{
 		{"empty data_dir", func(c *Config) { c.Core.DataDir = "" }, "core.data_dir"},
 		{"bad output_default", func(c *Config) { c.Core.OutputDefault = "yaml" }, "output_default"},
+		{"bad capture_mode", func(c *Config) { c.Harnesses.CaptureMode = "polling" }, "capture_mode"},
+		{"watch_poll_seconds zero", func(c *Config) { c.Harnesses.WatchPollSeconds = 0 }, "watch_poll_seconds"},
 		{"ttl zero", func(c *Config) { c.Pipeline.StagingTTLHours = 0 }, "staging_ttl_hours"},
 		{"bad provider", func(c *Config) { c.Pipeline.WorkerProvider = "anthropic" }, "worker_provider"},
 		{"empty model", func(c *Config) { c.Pipeline.WorkerModel = "" }, "worker_model"},
@@ -183,5 +185,40 @@ func TestLoadUnknownKeyRejected(t *testing.T) {
 	}
 	if _, err := Load(p); err == nil {
 		t.Fatal("expected error for unknown config key")
+	}
+}
+
+func TestExpandWatchDirs(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.Harnesses.CaptureMode = "log_watcher"
+	cfg.Harnesses.WatchPollSeconds = 5
+	cfg.Harnesses.WatchDirs = []string{
+		"~/logs/generic",
+		"claude-code:~/.claude/projects",
+		"codex:/var/log/codex",
+		"./relative-logs",
+		"  ",
+	}
+	if err := cfg.ExpandPaths(); err != nil {
+		t.Fatalf("ExpandPaths: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	want := []string{
+		filepath.Join(home, "logs/generic"),
+		"claude-code:" + filepath.Join(home, ".claude/projects"),
+		"codex:/var/log/codex",
+		"./relative-logs",
+		"  ",
+	}
+	for i := range want {
+		if cfg.Harnesses.WatchDirs[i] != want[i] {
+			t.Fatalf("WatchDirs[%d] = %q, want %q", i, cfg.Harnesses.WatchDirs[i], want[i])
+		}
 	}
 }

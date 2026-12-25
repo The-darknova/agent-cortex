@@ -2,6 +2,11 @@ package cli
 
 import (
 	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/danny/agent-cortex/internal/harness"
 	"github.com/spf13/cobra"
@@ -77,6 +82,93 @@ func newHarnessCmd(app *App) *cobra.Command {
 	}
 	installCmd.Flags().StringVar(&dirFlag, "dir", "", "Target installation directory (default ~/.config/cortex/hooks/<name>)")
 
-	parent.AddCommand(listCmd, printCmd, installCmd)
+	var (
+		watchDirsFlag  []string
+		watchHarness   string
+		watchPollFlag  string
+		watchOnceFlag  bool
+		watchRoleFlag  string
+		watchWorkspace string
+	)
+	watchCmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Poll local log directories or files and ingest new turns into staging.db",
+		Args:  UsageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			specs := watchDirsFlag
+			if len(specs) == 0 && app.Cfg != nil {
+				specs = app.Cfg.Harnesses.WatchDirs
+			}
+			if len(specs) == 0 {
+				return NewExitError(2, "no watch targets specified (pass --dir or configure harnesses.watch_dirs)")
+			}
+
+			targets := make([]harness.WatchTarget, 0, len(specs))
+			for _, spec := range specs {
+				t, err := harness.ParseWatchTarget(spec, watchHarness)
+				if err != nil {
+					return WrapExitError(2, err)
+				}
+				targets = append(targets, t)
+			}
+
+			pollInterval := 2 * time.Second
+			if app.Cfg != nil && app.Cfg.Harnesses.WatchPollSeconds > 0 {
+				pollInterval = time.Duration(app.Cfg.Harnesses.WatchPollSeconds) * time.Second
+			}
+			if strings.TrimSpace(watchPollFlag) != "" {
+				d, err := time.ParseDuration(watchPollFlag)
+				if err != nil || d <= 0 {
+					return NewExitError(2, fmt.Sprintf("invalid --poll duration %q", watchPollFlag))
+				}
+				pollInterval = d
+			}
+
+			switch watchRoleFlag {
+			case "user", "assistant", "tool":
+			default:
+				return NewExitError(2, fmt.Sprintf("invalid --role %q (expected user|assistant|tool)", watchRoleFlag))
+			}
+
+			ss, err := app.OpenStaging()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = ss.Close() }()
+
+			ctx := cmd.Context()
+			if !watchOnceFlag {
+				var stop func()
+				ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+				defer stop()
+			}
+
+			sum, err := harness.Watch(ctx, ss, harness.WatchOptions{
+				Targets:      targets,
+				PollInterval: pollInterval,
+				Once:         watchOnceFlag,
+				DefaultRole:  watchRoleFlag,
+				Workspace:    watchWorkspace,
+			})
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+
+			if app.JSONMode {
+				return WriteJSON(app.Stdout, sum)
+			}
+			_, err = fmt.Fprintf(app.Stdout, "cycles=%d files=%d ingested=%d errors=%d\n",
+				sum.Cycles, sum.FilesScanned, sum.ChunksIngested, len(sum.Errors))
+			return err
+		},
+	}
+	watchCmd.Flags().StringArrayVar(&watchDirsFlag, "dir", nil, "File, directory, or <harness>:<path> to watch (repeatable)")
+	watchCmd.Flags().StringVar(&watchHarness, "harness", "generic", "Default harness name for watch targets without a prefix")
+	watchCmd.Flags().StringVar(&watchPollFlag, "poll", "", "Poll interval duration (default harnesses.watch_poll_seconds)")
+	watchCmd.Flags().BoolVar(&watchOnceFlag, "once", false, "Run a single scan cycle and exit")
+	watchCmd.Flags().StringVar(&watchRoleFlag, "role", "assistant", "Default role for plain-text log lines (user|assistant|tool)")
+	watchCmd.Flags().StringVar(&watchWorkspace, "workspace", "", "Workspace path recorded on ingested sessions")
+
+	parent.AddCommand(listCmd, printCmd, installCmd, watchCmd)
 	return parent
 }

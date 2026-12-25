@@ -28,8 +28,11 @@ type CoreConfig struct {
 }
 
 type HarnessesConfig struct {
-	Enabled    []string `toml:"enabled" json:"enabled"`
-	AutoIngest bool     `toml:"auto_ingest" json:"auto_ingest"`
+	Enabled          []string `toml:"enabled" json:"enabled"`
+	AutoIngest       bool     `toml:"auto_ingest" json:"auto_ingest"`
+	CaptureMode      string   `toml:"capture_mode" json:"capture_mode"`
+	WatchDirs        []string `toml:"watch_dirs" json:"watch_dirs"`
+	WatchPollSeconds int      `toml:"watch_poll_seconds" json:"watch_poll_seconds"`
 }
 
 type PipelineConfig struct {
@@ -79,8 +82,11 @@ func DefaultConfig() *Config {
 			OutputDefault: "compact",
 		},
 		Harnesses: HarnessesConfig{
-			Enabled:    []string{},
-			AutoIngest: false,
+			Enabled:          []string{},
+			AutoIngest:       false,
+			CaptureMode:      "post_turn_hook",
+			WatchDirs:        []string{},
+			WatchPollSeconds: 2,
 		},
 		Pipeline: PipelineConfig{
 			Schedule:            "0 */6 * * *",
@@ -184,6 +190,17 @@ func (c *Config) ExpandPaths() error {
 		}
 		c.Core.DataDir = expanded
 	}
+	for i, raw := range c.Harnesses.WatchDirs {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		expanded, err := expandWatchDirEntry(entry)
+		if err != nil {
+			return fmt.Errorf("harnesses.watch_dirs[%d]: %w", i, err)
+		}
+		c.Harnesses.WatchDirs[i] = expanded
+	}
 	if c.Sync.SSHKeyPath != "" {
 		expanded, err := ExpandPath(c.Sync.SSHKeyPath)
 		if err != nil {
@@ -200,6 +217,33 @@ func (c *Config) ExpandPaths() error {
 	}
 	c.Sync.SSHKnownHostsPath = expandedKnownHosts
 	return nil
+}
+
+func isValidHarnessPrefix(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func expandWatchDirEntry(entry string) (string, error) {
+	if idx := strings.IndexByte(entry, ':'); idx > 1 {
+		prefix := entry[:idx]
+		rest := entry[idx+1:]
+		if isValidHarnessPrefix(prefix) && (rest == "~" || strings.HasPrefix(rest, "~/") || strings.HasPrefix(rest, `~\`) || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, ".")) {
+			expanded, err := ExpandPath(rest)
+			if err != nil {
+				return "", err
+			}
+			return prefix + ":" + expanded, nil
+		}
+	}
+	return ExpandPath(entry)
 }
 
 // Load reads, parses, expands, and validates the TOML config file at path.
@@ -297,6 +341,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Core.OutputDefault != "compact" && c.Core.OutputDefault != "json" {
 		errs = append(errs, fmt.Sprintf("core.output_default must be \"compact\" or \"json\" (got %q)", c.Core.OutputDefault))
+	}
+	if !slices.Contains([]string{"post_turn_hook", "log_watcher"}, c.Harnesses.CaptureMode) {
+		errs = append(errs, fmt.Sprintf("harnesses.capture_mode must be \"post_turn_hook\" or \"log_watcher\" (got %q)", c.Harnesses.CaptureMode))
+	}
+	if c.Harnesses.WatchPollSeconds < 1 {
+		errs = append(errs, fmt.Sprintf("harnesses.watch_poll_seconds must be >= 1 (got %d)", c.Harnesses.WatchPollSeconds))
 	}
 	if c.Pipeline.StagingTTLHours < 1 {
 		errs = append(errs, fmt.Sprintf("pipeline.staging_ttl_hours must be >= 1 (got %d)", c.Pipeline.StagingTTLHours))
