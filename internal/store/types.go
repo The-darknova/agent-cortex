@@ -284,3 +284,20 @@ type LogSearchResult struct {
 	CreatedAt string `json:"created_at"`
 	Snippet   string `json:"snippet"`
 }
+
+// SyncSnapshotData holds all cortex.db rows (including soft-deleted tombstones) for LWW sync.
+type SyncSnapshotData struct {
+	Entities  []Entity      `json:"entities"`
+	Aliases   []EntityAlias `json:"entity_aliases"`
+	Relations []Relation    `json:"relations"`
+	Rules     []Rule        `json:"rules"`
+}
+
+// MergedSnapshotData holds the LWW-merged rows and colliding loser entity IDs to clean up safely.
+type MergedSnapshotData struct {
+	Entities       []Entity
+	Aliases        []EntityAlias
+	Relations      []Relation
+	Rules          []Rule
+	LoserEntityIDs []string
+}

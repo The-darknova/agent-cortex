@@ -1,0 +1,301 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/danny/agent-cortex/internal/config"
+	"github.com/danny/agent-cortex/internal/store"
+)
+
+// S3Backend implements SyncBackend via pure-Go HTTP + AWS Signature V4 (S3/R2/MinIO).
+type S3Backend struct {
+	cfg    config.SyncConfig
+	passFn PassphraseProvider
+	HTTP   *http.Client
+}
+
+func NewS3Backend(cfg config.SyncConfig, passFn PassphraseProvider) *S3Backend {
+	return &S3Backend{
+		cfg:    cfg,
+		passFn: passFn,
+		HTTP:   &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (b *S3Backend) Name() string { return "s3" }
+
+func (b *S3Backend) objectKey(name string) string {
+	prefix := strings.Trim(b.cfg.S3Prefix, "/")
+	if prefix == "" {
+		return name
+	}
+	return prefix + "/" + name
+}
+
+func (b *S3Backend) snapshotFilename() string {
+	if b.cfg.EncryptRemoteDB {
+		return "cortex-snapshot.enc"
+	}
+	return "cortex-snapshot.json"
+}
+
+func (b *S3Backend) credentials() (accessKey, secretKey string, err error) {
+	if b.cfg.S3AccessKeyEnv != "" {
+		accessKey = strings.TrimSpace(os.Getenv(b.cfg.S3AccessKeyEnv))
+	}
+	if b.cfg.S3SecretKeyEnv != "" {
+		secretKey = strings.TrimSpace(os.Getenv(b.cfg.S3SecretKeyEnv))
+	}
+	if accessKey == "" || secretKey == "" {
+		return "", "", fmt.Errorf("missing S3 credentials in %s / %s", b.cfg.S3AccessKeyEnv, b.cfg.S3SecretKeyEnv)
+	}
+	return accessKey, secretKey, nil
+}
+
+func (b *S3Backend) buildURL(key string) (string, string, error) {
+	if strings.TrimSpace(b.cfg.S3Bucket) == "" {
+		return "", "", errors.New("sync.s3_bucket is not configured")
+	}
+	region := strings.TrimSpace(b.cfg.S3Region)
+	if region == "" {
+		region = "us-east-1"
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(b.cfg.S3Endpoint), "/")
+	if endpoint == "" {
+		if region == "auto" {
+			region = "us-east-1"
+		}
+		endpoint = fmt.Sprintf("https://s3.%s.amazonaws.com", region)
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", "", fmt.Errorf("parse s3_endpoint %q: %w", endpoint, err)
+	}
+	cleanKey := strings.TrimLeft(key, "/")
+	if b.cfg.S3UsePathStyle {
+		u.Path = path.Join("/", u.Path, b.cfg.S3Bucket, cleanKey)
+	} else {
+		u.Host = b.cfg.S3Bucket + "." + u.Host
+		u.Path = path.Join("/", u.Path, cleanKey)
+	}
+	return u.String(), region, nil
+}
+
+func (b *S3Backend) doSignedRequest(ctx context.Context, method, key string, body []byte) (int, []byte, error) {
+	accessKey, secretKey, err := b.credentials()
+	if err != nil {
+		return 0, nil, err
+	}
+	rawURL, region, err := b.buildURL(key)
+	if err != nil {
+		return 0, nil, err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+
+	now := time.Now().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	payloadHash := SHA256Hex(body)
+
+	req.Header.Set("Host", u.Host)
+	req.Header.Set("x-amz-date", amzDate)
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+	if method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+
+	canonicalURI := u.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", u.Host, payloadHash, amzDate)
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	canonicalRequest := strings.Join([]string{
+		method,
+		canonicalURI,
+		u.RawQuery,
+		canonicalHeaders,
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		SHA256Hex([]byte(canonicalRequest)),
+	}, "\n")
+
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, "s3")
+	kSigning := hmacSHA256(kService, "aws4_request")
+	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+
+	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		accessKey, scope, signedHeaders, signature)
+	req.Header.Set("Authorization", authHeader)
+
+	client := b.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error {
+	snapBlob, err := encodeSnapshot(snapshot, b.cfg.EncryptRemoteDB, b.passFn)
+	if err != nil {
+		return err
+	}
+
+	if code, body, err := b.doSignedRequest(ctx, http.MethodPut, b.objectKey(b.snapshotFilename()), snapBlob); err != nil {
+		return fmt.Errorf("s3 put snapshot: %w", err)
+	} else if code < 200 || code >= 300 {
+		return fmt.Errorf("s3 put snapshot HTTP %d: %s", code, strings.TrimSpace(string(body)))
+	}
+
+	manifest := Manifest{
+		SchemaVersion:  SnapshotSchemaVersion,
+		DeviceID:       snapshot.DeviceID,
+		UpdatedAt:      store.NowUTC(),
+		Encrypted:      b.cfg.EncryptRemoteDB,
+		SnapshotSHA256: SHA256Hex(snapBlob),
+	}
+	if len(vaultBytes) > 0 {
+		if code, body, err := b.doSignedRequest(ctx, http.MethodPut, b.objectKey("vault.enc"), vaultBytes); err != nil {
+			return fmt.Errorf("s3 put vault.enc: %w", err)
+		} else if code < 200 || code >= 300 {
+			return fmt.Errorf("s3 put vault.enc HTTP %d: %s", code, strings.TrimSpace(string(body)))
+		}
+		manifest.VaultSHA256 = SHA256Hex(vaultBytes)
+	}
+
+	mBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if code, body, err := b.doSignedRequest(ctx, http.MethodPut, b.objectKey("manifest.json"), mBytes); err != nil {
+		return fmt.Errorf("s3 put manifest: %w", err)
+	} else if code < 200 || code >= 300 {
+		return fmt.Errorf("s3 put manifest HTTP %d: %s", code, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
+	state := &RemoteState{}
+
+	if code, mBytes, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("manifest.json"), nil); err != nil {
+		return nil, fmt.Errorf("s3 get manifest: %w", err)
+	} else if code == http.StatusOK {
+		var m Manifest
+		if err := json.Unmarshal(mBytes, &m); err == nil {
+			state.UpdatedAt = m.UpdatedAt
+		}
+	} else if code != http.StatusNotFound {
+		return nil, fmt.Errorf("s3 get manifest HTTP %d: %s", code, strings.TrimSpace(string(mBytes)))
+	}
+
+	names := []string{b.snapshotFilename()}
+	if b.cfg.EncryptRemoteDB {
+		names = append(names, "cortex-snapshot.json")
+	} else {
+		names = append(names, "cortex-snapshot.enc")
+	}
+	for _, n := range names {
+		code, blob, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey(n), nil)
+		if err != nil {
+			return nil, fmt.Errorf("s3 get %s: %w", n, err)
+		}
+		if code == http.StatusNotFound {
+			continue
+		}
+		if code != http.StatusOK {
+			return nil, fmt.Errorf("s3 get %s HTTP %d: %s", n, code, strings.TrimSpace(string(blob)))
+		}
+		snap, err := decodeSnapshot(blob, b.passFn)
+		if err != nil {
+			return nil, err
+		}
+		state.Snapshot = snap
+		break
+	}
+
+	code, vBlob, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("vault.enc"), nil)
+	if err != nil {
+		return nil, fmt.Errorf("s3 get vault.enc: %w", err)
+	}
+	if code == http.StatusOK && len(vBlob) > 0 {
+		state.VaultBytes = vBlob
+		state.VaultHash = SHA256Hex(vBlob)
+	} else if code != http.StatusNotFound && code != http.StatusOK {
+		return nil, fmt.Errorf("s3 get vault.enc HTTP %d: %s", code, strings.TrimSpace(string(vBlob)))
+	}
+
+	return state, nil
+}
+
+func (b *S3Backend) Status(ctx context.Context) (*BackendStatus, error) {
+	st := &BackendStatus{Backend: "s3", Detail: b.cfg.S3Bucket}
+	code, mBytes, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("manifest.json"), nil)
+	if err != nil {
+		st.Detail = err.Error()
+		return st, err
+	}
+	if code == http.StatusNotFound {
+		st.Reachable = true
+		st.HasRemote = false
+		return st, nil
+	}
+	if code != http.StatusOK {
+		st.Detail = fmt.Sprintf("HTTP %d", code)
+		return st, fmt.Errorf("s3 status HTTP %d: %s", code, strings.TrimSpace(string(mBytes)))
+	}
+	st.Reachable = true
+	st.HasRemote = true
+	var m Manifest
+	if err := json.Unmarshal(mBytes, &m); err == nil {
+		st.UpdatedAt = m.UpdatedAt
+	}
+	return st, nil
+}

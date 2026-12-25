@@ -1,0 +1,167 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/danny/agent-cortex/internal/config"
+	"github.com/danny/agent-cortex/internal/store"
+)
+
+// SyncSummary describes the outcome of a Push or Pull operation.
+type SyncSummary struct {
+	Backend      string `json:"backend"`
+	Action       string `json:"action"`
+	Entities     int    `json:"entities"`
+	Aliases      int    `json:"aliases"`
+	Relations    int    `json:"relations"`
+	Rules        int    `json:"rules"`
+	VaultUpdated bool   `json:"vault_updated"`
+	Timestamp    string `json:"timestamp"`
+}
+
+// SyncStatusReport combines remote backend status with local sync_meta timestamps.
+type SyncStatusReport struct {
+	BackendStatus
+	DeviceID   string `json:"device_id"`
+	LastPushAt string `json:"last_push_at,omitempty"`
+	LastPullAt string `json:"last_pull_at,omitempty"`
+}
+
+// Manager orchestrates two-tier knowledge + ciphertext vault sync against a SyncBackend.
+type Manager struct {
+	cfg     *config.Config
+	cs      *store.CortexStore
+	backend SyncBackend
+	passFn  PassphraseProvider
+}
+
+func NewManager(cfg *config.Config, cs *store.CortexStore, backend SyncBackend, passFn PassphraseProvider) *Manager {
+	return &Manager{
+		cfg:     cfg,
+		cs:      cs,
+		backend: backend,
+		passFn:  passFn,
+	}
+}
+
+func (m *Manager) exportLocalSnapshot(ctx context.Context) (*SyncSnapshot, error) {
+	data, err := m.cs.ExportSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &SyncSnapshot{
+		SchemaVersion: SnapshotSchemaVersion,
+		ExportedAt:    store.NowUTC(),
+		DeviceID:      m.cs.DeviceID(),
+		Entities:      data.Entities,
+		Aliases:       data.Aliases,
+		Relations:     data.Relations,
+		Rules:         data.Rules,
+	}, nil
+}
+
+// Pull fetches remote state, merges cortex.db via FK-safe LWW, and merges vault.enc ciphertext/entries.
+func (m *Manager) Pull(ctx context.Context) (*SyncSummary, error) {
+	remote, err := m.backend.Pull(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	summary := &SyncSummary{
+		Backend:   m.backend.Name(),
+		Action:    "pull",
+		Timestamp: store.NowUTC(),
+	}
+
+	if remote != nil && remote.Snapshot != nil {
+		local, err := m.exportLocalSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		merged := MergeSnapshots(local, remote.Snapshot)
+		if err := m.cs.ApplyMergedSnapshot(ctx, merged, "last_pull_at"); err != nil {
+			return nil, err
+		}
+		summary.Entities = len(merged.Entities)
+		summary.Aliases = len(merged.Aliases)
+		summary.Relations = len(merged.Relations)
+		summary.Rules = len(merged.Rules)
+	} else {
+		_ = m.cs.SetSyncMeta(ctx, "last_pull_at", summary.Timestamp)
+	}
+
+	if remote != nil && len(remote.VaultBytes) > 0 {
+		vaultPath := filepath.Join(m.cfg.Core.DataDir, "vault.enc")
+		updated, err := MergeVaultFiles(vaultPath, remote.VaultBytes, m.passFn)
+		if err != nil {
+			return nil, fmt.Errorf("merge vault.enc: %w", err)
+		}
+		summary.VaultUpdated = updated
+	}
+
+	return summary, nil
+}
+
+// Push pulls and LWW-merges any existing remote state first to prevent clobbering concurrent remote edits,
+// then pushes the merged cortex.db snapshot and vault.enc ciphertext.
+func (m *Manager) Push(ctx context.Context) (*SyncSummary, error) {
+	if _, err := m.Pull(ctx); err != nil {
+		return nil, fmt.Errorf("pre-push pull: %w", err)
+	}
+
+	snap, err := m.exportLocalSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var vaultBytes []byte
+	vaultPath := filepath.Join(m.cfg.Core.DataDir, "vault.enc")
+	if b, err := os.ReadFile(vaultPath); err == nil {
+		vaultBytes = b
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read local vault.enc: %w", err)
+	}
+
+	if err := m.backend.Push(ctx, snap, vaultBytes); err != nil {
+		return nil, err
+	}
+
+	now := store.NowUTC()
+	if err := m.cs.SetSyncMeta(ctx, "last_push_at", now); err != nil {
+		return nil, err
+	}
+
+	return &SyncSummary{
+		Backend:   m.backend.Name(),
+		Action:    "push",
+		Entities:  len(snap.Entities),
+		Aliases:   len(snap.Aliases),
+		Relations: len(snap.Relations),
+		Rules:     len(snap.Rules),
+		Timestamp: now,
+	}, nil
+}
+
+// Status reports remote reachability and local sync_meta timestamps.
+func (m *Manager) Status(ctx context.Context) (*SyncStatusReport, error) {
+	st, err := m.backend.Status(ctx)
+	report := &SyncStatusReport{
+		DeviceID: m.cs.DeviceID(),
+	}
+	if st != nil {
+		report.BackendStatus = *st
+	} else {
+		report.Backend = m.backend.Name()
+	}
+	if v, ok, _ := m.cs.GetSyncMeta(ctx, "last_push_at"); ok {
+		report.LastPushAt = v
+	}
+	if v, ok, _ := m.cs.GetSyncMeta(ctx, "last_pull_at"); ok {
+		report.LastPullAt = v
+	}
+	return report, err
+}

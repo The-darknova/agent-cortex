@@ -817,6 +817,13 @@ func (s *CortexStore) RebuildCortexFTS(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := rebuildCortexFTSTx(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func rebuildCortexFTSTx(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts`); err != nil {
 		return err
 	}
@@ -872,7 +879,7 @@ WHERE deleted_at IS NULL AND status = 'active' AND category NOT IN ('entity_revi
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func syncEntityFTSTx(ctx context.Context, tx *sql.Tx, entityID string) error {
@@ -1145,4 +1152,292 @@ WHERE id = ? AND deleted_at IS NULL`, now, now, s.deviceID, id)
 func (s *CortexStore) OptimizeFTS(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cortex_fts(cortex_fts) VALUES('optimize')`)
 	return err
+}
+
+// ExportSnapshot exports all entities, entity_aliases, relations, and rules including tombstones.
+func (s *CortexStore) ExportSnapshot(ctx context.Context) (*SyncSnapshotData, error) {
+	out := &SyncSnapshotData{
+		Entities:  []Entity{},
+		Aliases:   []EntityAlias{},
+		Relations: []Relation{},
+		Rules:     []Rule{},
+	}
+
+	entRows, err := s.db.QueryContext(ctx, `
+SELECT id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at
+FROM entities
+ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for entRows.Next() {
+		var (
+			e       Entity
+			attrRaw string
+			delAt   sql.NullString
+		)
+		if err := entRows.Scan(&e.ID, &e.CanonicalName, &e.Type, &e.Summary, &attrRaw, &e.Confidence, &e.Source, &e.DeviceID, &e.CreatedAt, &e.UpdatedAt, &delAt); err != nil {
+			_ = entRows.Close()
+			return nil, err
+		}
+		if delAt.Valid {
+			v := delAt.String
+			e.DeletedAt = &v
+		}
+		e.Attributes = map[string]string{}
+		if attrRaw != "" {
+			_ = json.Unmarshal([]byte(attrRaw), &e.Attributes)
+		}
+		out.Entities = append(out.Entities, e)
+	}
+	if err := entRows.Err(); err != nil {
+		_ = entRows.Close()
+		return nil, err
+	}
+	_ = entRows.Close()
+
+	aliasRows, err := s.db.QueryContext(ctx, `
+SELECT alias, entity_id, updated_at, device_id, deleted_at
+FROM entity_aliases
+ORDER BY alias ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for aliasRows.Next() {
+		var (
+			a     EntityAlias
+			delAt sql.NullString
+		)
+		if err := aliasRows.Scan(&a.Alias, &a.EntityID, &a.UpdatedAt, &a.DeviceID, &delAt); err != nil {
+			_ = aliasRows.Close()
+			return nil, err
+		}
+		if delAt.Valid {
+			v := delAt.String
+			a.DeletedAt = &v
+		}
+		out.Aliases = append(out.Aliases, a)
+	}
+	if err := aliasRows.Err(); err != nil {
+		_ = aliasRows.Close()
+		return nil, err
+	}
+	_ = aliasRows.Close()
+
+	relRows, err := s.db.QueryContext(ctx, `
+SELECT id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at
+FROM relations
+ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for relRows.Next() {
+		var (
+			r       Relation
+			metaRaw string
+			delAt   sql.NullString
+		)
+		if err := relRows.Scan(&r.ID, &r.FromEntityID, &r.RelationType, &r.ToEntityID, &metaRaw, &r.DeviceID, &r.UpdatedAt, &delAt); err != nil {
+			_ = relRows.Close()
+			return nil, err
+		}
+		if delAt.Valid {
+			v := delAt.String
+			r.DeletedAt = &v
+		}
+		r.Metadata = map[string]any{}
+		if metaRaw != "" {
+			_ = json.Unmarshal([]byte(metaRaw), &r.Metadata)
+		}
+		out.Relations = append(out.Relations, r)
+	}
+	if err := relRows.Err(); err != nil {
+		_ = relRows.Close()
+		return nil, err
+	}
+	_ = relRows.Close()
+
+	ruleRows, err := s.db.QueryContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at
+FROM rules
+ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for ruleRows.Next() {
+		var (
+			r     Rule
+			delAt sql.NullString
+		)
+		if err := ruleRows.Scan(&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt, &delAt); err != nil {
+			_ = ruleRows.Close()
+			return nil, err
+		}
+		if delAt.Valid {
+			v := delAt.String
+			r.DeletedAt = &v
+		}
+		out.Rules = append(out.Rules, r)
+	}
+	if err := ruleRows.Err(); err != nil {
+		_ = ruleRows.Close()
+		return nil, err
+	}
+	_ = ruleRows.Close()
+
+	return out, nil
+}
+
+// ApplyMergedSnapshot writes a merged snapshot in an FK-safe 5-step transaction
+// while preserving PRAGMA foreign_keys=ON and never overwriting local device_id.
+func (s *CortexStore) ApplyMergedSnapshot(ctx context.Context, merged *MergedSnapshotData, metaKey string) error {
+	if merged == nil {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Step 1: Temporarily rename any loser entity rows so UNIQUE(canonical_name) is clear without firing ON DELETE CASCADE.
+	for _, loserID := range merged.LoserEntityIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE entities SET canonical_name = '__remap_' || id WHERE id = ?`, loserID); err != nil {
+			return fmt.Errorf("step 1 rename loser %s: %w", loserID, err)
+		}
+	}
+
+	// Step 2: Upsert all winning entities.
+	for _, e := range merged.Entities {
+		attrs := e.Attributes
+		if attrs == nil {
+			attrs = map[string]string{}
+		}
+		attrJSON, err := json.Marshal(attrs)
+		if err != nil {
+			return err
+		}
+		var delArg any
+		if e.DeletedAt != nil {
+			delArg = *e.DeletedAt
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO entities(id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    canonical_name = excluded.canonical_name,
+    type = excluded.type,
+    summary = excluded.summary,
+    attributes = excluded.attributes,
+    confidence = excluded.confidence,
+    source = excluded.source,
+    device_id = excluded.device_id,
+    created_at = excluded.created_at,
+    updated_at = excluded.updated_at,
+    deleted_at = excluded.deleted_at`,
+			e.ID, e.CanonicalName, e.Type, e.Summary, string(attrJSON), e.Confidence, e.Source, e.DeviceID, e.CreatedAt, e.UpdatedAt, delArg); err != nil {
+			return fmt.Errorf("step 2 upsert entity %s: %w", e.ID, err)
+		}
+	}
+
+	// Step 3: Upsert remapped aliases and relations, and remove any dangling child rows referencing loser IDs.
+	for _, a := range merged.Aliases {
+		var delArg any
+		if a.DeletedAt != nil {
+			delArg = *a.DeletedAt
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
+VALUES(?, ?, ?, ?, ?)
+ON CONFLICT(alias) DO UPDATE SET
+    entity_id = excluded.entity_id,
+    updated_at = excluded.updated_at,
+    device_id = excluded.device_id,
+    deleted_at = excluded.deleted_at`,
+			a.Alias, a.EntityID, a.UpdatedAt, a.DeviceID, delArg); err != nil {
+			return fmt.Errorf("step 3 upsert alias %s: %w", a.Alias, err)
+		}
+	}
+	for _, r := range merged.Relations {
+		meta := r.Metadata
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		metaJSON, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		var delArg any
+		if r.DeletedAt != nil {
+			delArg = *r.DeletedAt
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    from_entity_id = excluded.from_entity_id,
+    relation_type = excluded.relation_type,
+    to_entity_id = excluded.to_entity_id,
+    metadata = excluded.metadata,
+    device_id = excluded.device_id,
+    updated_at = excluded.updated_at,
+    deleted_at = excluded.deleted_at`,
+			r.ID, r.FromEntityID, r.RelationType, r.ToEntityID, string(metaJSON), r.DeviceID, r.UpdatedAt, delArg); err != nil {
+			return fmt.Errorf("step 3 upsert relation %s: %w", r.ID, err)
+		}
+	}
+	for _, loserID := range merged.LoserEntityIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entity_aliases WHERE entity_id = ?`, loserID); err != nil {
+			return fmt.Errorf("step 3 clean aliases for loser %s: %w", loserID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?`, loserID, loserID); err != nil {
+			return fmt.Errorf("step 3 clean relations for loser %s: %w", loserID, err)
+		}
+	}
+
+	// Step 4: Delete loser entity rows now that zero child rows reference them.
+	for _, loserID := range merged.LoserEntityIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM entities WHERE id = ?`, loserID); err != nil {
+			return fmt.Errorf("step 4 delete loser %s: %w", loserID, err)
+		}
+	}
+
+	// Step 5: Upsert merged rules, rebuild cortex_fts, and update sync_meta (never touching device_id).
+	for _, r := range merged.Rules {
+		var delArg any
+		if r.DeletedAt != nil {
+			delArg = *r.DeletedAt
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    category = excluded.category,
+    title = excluded.title,
+    content = excluded.content,
+    scope = excluded.scope,
+    confidence = excluded.confidence,
+    source = excluded.source,
+    status = excluded.status,
+    device_id = excluded.device_id,
+    created_at = excluded.created_at,
+    updated_at = excluded.updated_at,
+    deleted_at = excluded.deleted_at`,
+			r.ID, r.Category, r.Title, r.Content, r.Scope, r.Confidence, r.Source, r.Status, r.DeviceID, r.CreatedAt, r.UpdatedAt, delArg); err != nil {
+			return fmt.Errorf("step 5 upsert rule %s: %w", r.ID, err)
+		}
+	}
+
+	if err := rebuildCortexFTSTx(ctx, tx); err != nil {
+		return fmt.Errorf("step 5 rebuild cortex_fts: %w", err)
+	}
+	if metaKey != "" {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO sync_meta(key, value) VALUES(?, ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, metaKey, NowUTC()); err != nil {
+			return fmt.Errorf("step 5 update sync_meta: %w", err)
+		}
+	}
+
+	return tx.Commit()
 }

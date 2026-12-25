@@ -1,0 +1,127 @@
+package sync
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/danny/agent-cortex/internal/vault"
+)
+
+// SHA256Hex returns the lowercase hex SHA-256 digest of data.
+func SHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// MergeVaultFiles reconciles remote ciphertext vault.enc bytes with local vault.enc.
+// - If local vault.enc does not exist, remote ciphertext is written directly without decryption.
+// - If both exist and differ by SHA-256, both are unlocked in memory, LWW-merged by entry,
+//   zeroed on return, and written atomically as 0600 ciphertext.
+func MergeVaultFiles(vaultPath string, remoteCiphertext []byte, passFn PassphraseProvider) (bool, error) {
+	if len(remoteCiphertext) == 0 {
+		return false, nil
+	}
+
+	localCiphertext, err := os.ReadFile(vaultPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(vaultPath), 0o700); mkErr != nil {
+			return false, mkErr
+		}
+		if werr := vault.WriteFileAtomic(vaultPath, remoteCiphertext, 0o600); werr != nil {
+			return false, werr
+		}
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read local vault %q: %w", vaultPath, err)
+	}
+
+	if SHA256Hex(localCiphertext) == SHA256Hex(remoteCiphertext) {
+		return false, nil
+	}
+
+	if passFn == nil {
+		return false, errors.New("cannot merge differing vaults without passphrase provider")
+	}
+	pw, err := passFn()
+	if err != nil {
+		return false, fmt.Errorf("resolve passphrase for vault merge: %w", err)
+	}
+	defer clear(pw)
+
+	localPT, err := vault.EnvelopeDecrypt(localCiphertext, pw)
+	if err != nil {
+		return false, fmt.Errorf("decrypt local vault: %w", err)
+	}
+	defer clear(localPT)
+
+	remotePT, err := vault.EnvelopeDecrypt(remoteCiphertext, pw)
+	if err != nil {
+		return false, fmt.Errorf("decrypt remote vault: %w", err)
+	}
+	defer clear(remotePT)
+
+	var localPayload, remotePayload vault.VaultPayload
+	if err := json.Unmarshal(localPT, &localPayload); err != nil {
+		return false, fmt.Errorf("decode local vault: %w", err)
+	}
+	if err := json.Unmarshal(remotePT, &remotePayload); err != nil {
+		return false, fmt.Errorf("decode remote vault: %w", err)
+	}
+
+	merged := MergeVaultPayloads(&localPayload, &remotePayload)
+	defer func() {
+		for k := range localPayload.Entries {
+			localPayload.Entries[k] = vault.VaultEntry{}
+		}
+		for k := range remotePayload.Entries {
+			remotePayload.Entries[k] = vault.VaultEntry{}
+		}
+		for k := range merged.Entries {
+			merged.Entries[k] = vault.VaultEntry{}
+		}
+	}()
+
+	mergedJSON, err := json.Marshal(merged)
+	if err != nil {
+		return false, fmt.Errorf("marshal merged vault: %w", err)
+	}
+	defer clear(mergedJSON)
+
+	mergedBlob, err := vault.EnvelopeEncrypt(mergedJSON, pw)
+	if err != nil {
+		return false, fmt.Errorf("encrypt merged vault: %w", err)
+	}
+	if err := vault.WriteFileAtomic(vaultPath, mergedBlob, 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// MergeVaultPayloads merges two VaultPayloads at the entry level via LWW on (updated_at, device_id),
+// respecting deleted_at tombstones.
+func MergeVaultPayloads(local, remote *vault.VaultPayload) *vault.VaultPayload {
+	out := &vault.VaultPayload{
+		Version: 1,
+		Entries: make(map[string]vault.VaultEntry),
+	}
+	if local != nil {
+		for k, e := range local.Entries {
+			out.Entries[k] = e
+		}
+	}
+	if remote != nil {
+		for k, e := range remote.Entries {
+			cur, ok := out.Entries[k]
+			if !ok || LWWWins(e.UpdatedAt, e.DeviceID, cur.UpdatedAt, cur.DeviceID) {
+				out.Entries[k] = e
+			}
+		}
+	}
+	return out
+}
