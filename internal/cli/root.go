@@ -80,8 +80,12 @@ func NewRootCmd(app *App) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "cortex",
 		Short:         "Local-first knowledge factory, secrets broker, and sync CLI for AI agents",
+		Version:       Version,
 		SilenceErrors: true,
 		SilenceUsage:  true,
+		CompletionOptions: cobra.CompletionOptions{
+			DisableDefaultCmd: true,
+		},
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("compact") && cmd.Flags().Changed("json") {
 				return NewExitError(2, "--compact and --json are mutually exclusive")
