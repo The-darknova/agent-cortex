@@ -74,7 +74,7 @@ type SyncConfig struct {
 	TursoAuthTokenEnv string `toml:"turso_auth_token_env" json:"turso_auth_token_env"`
 }
 
-// DefaultConfig returns a Config populated with SPEC.md §2.3 defaults.
+// DefaultConfig returns a Config populated with docs/SPEC.md §4 defaults.
 func DefaultConfig() *Config {
 	return &Config{
 		Core: CoreConfig{
@@ -332,7 +332,7 @@ func WriteDefault(path string, force bool) (written bool, err error) {
 	return true, nil
 }
 
-// Validate enforces all SPEC.md §2.3 validation rules.
+// Validate enforces all docs/SPEC.md §4 validation rules.
 func (c *Config) Validate() error {
 	var errs []string
 

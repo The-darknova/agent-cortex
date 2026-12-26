@@ -19,7 +19,7 @@
 
 | Component | Package / Technology |
 | :--- | :--- |
-| Language & Build | Go 1.23+ (module currently `go 1.26.0`), `CGO_ENABLED=0` static binary |
+| Language & Build | Go 1.26+ (module targets `go 1.26.0`), `CGO_ENABLED=0` static binary |
 | CLI Framework | `github.com/spf13/cobra` |
 | Config Parsing | `github.com/BurntSushi/toml` (`~/.config/cortex/config.toml`) |
 | Embedded SQLite | `modernc.org/sqlite` (WAL + FTS5, CGO-free) |
@@ -227,13 +227,13 @@ Exit codes: `0` success, `1` runtime/I/O error, `2` usage/validation/security-ar
 - **Recall & Memory**: `cortex index`, `cortex recall <query>`, `cortex remember <statement>`, `cortex entity get|set|list|delete`, `cortex rule list|add|delete`
 - **Staging & Logs**: `cortex ingest`, `cortex log search <query>`, `cortex log slice <chunk_id>`
 - **Secrets & Exec Broker** (no plaintext export command exists): `cortex secret set <key>`, `cortex secret import <file.env>`, `cortex secret list`, `cortex secret delete <key>`, `cortex exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]`
-- **Consolidation & Scheduling**: `cortex digest`, `cortex review`, `cortex schedule install|uninstall|status`
+- **Consolidation & Scheduling**: `cortex digest`, `cortex review [--list|--approve <id>|--edit <id> --content <text>|--reject <id>]`, `cortex schedule install|uninstall|status`
 - **Multi-PC Sync**: `cortex sync push|pull|status`
-- **Harness Integration**: `cortex harness list`, `cortex harness print <name>`, `cortex harness install <name>`, `cortex harness watch`
+- **Harness Integration**: `cortex harness list`, `cortex harness print <name>`, `cortex harness install <name>`, `cortex harness watch` (`harnesses.capture_mode = "log_watcher"` polls `harnesses.watch_dirs` every `harnesses.watch_poll_seconds`)
 
 ## 6. Pipeline & Sync Behavior
 
-- **Consolidation (`cortex digest`)**: (1) Fetch unprocessed chunks up to `max_chunks_per_digest`, deduplicate by `content_hash`, strip ANSI escapes, and pair error-to-recovery sequences (`exit_code != 0` followed by `exit_code == 0`); (2) call HTTP `WorkerClient` (`gemini`, `openai`, or `ollama`) requesting strict JSON (`entities_upsert`, `rules_upsert`, `lessons_learned`, `refinements`); (3) confidence-gate merges into `cortex.db` (`confidence >= auto_merge_confidence` without conflicting `user_direct` records -> `active`, otherwise `pending_review`); (4) mark processed, purge chunks older than `staging_ttl_hours`, optimize FTS5 indexes, and optionally auto-sync.
+- **Consolidation (`cortex digest`)**: (1) Fetch unprocessed chunks up to `max_chunks_per_digest`, deduplicate by `content_hash`, strip ANSI escapes, and pair error-to-recovery sequences (`exit_code != 0` followed by `exit_code == 0`); (2) call HTTP `WorkerClient` (`gemini`, `openai`, or `ollama`) requesting strict JSON (`entities_upsert`, `rules_upsert`, `lessons_learned`, `refinements`); (3) confidence-gate merges into `cortex.db` (`confidence >= auto_merge_confidence` without conflicting `user_direct` records -> `active`, otherwise `pending_review`, using internal rule categories `entity_review` and `refinement_review` for queued entity and refinement proposals); (4) mark processed, purge chunks older than `staging_ttl_hours`, optimize FTS5 indexes, and optionally auto-sync.
 - **Sync (`cortex sync`)**: `SyncBackend` (`Push`, `Pull`, `Status`) across `ssh` (SFTP + `known_hosts`), `s3` (AWS SigV4), and `turso` (libSQL Hrana HTTP). Merges rows via LWW (`updated_at`, tie-break `device_id`) honoring `deleted_at` tombstones and 5-step FK-safe transactions. Transfers `vault.enc` strictly as ciphertext.
 
 ## 7. Acceptance Criteria Summary (Phases 1-5)

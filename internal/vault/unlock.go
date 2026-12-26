@@ -86,7 +86,7 @@ func DefaultPassphraseOptions(unlockMethod string) PassphraseOptions {
 	}
 }
 
-// ResolvePassphrase resolves the shared vault passphrase following SPEC.md §3.2 order:
+// ResolvePassphrase resolves the shared vault passphrase following docs/SPEC.md §3.3 order:
 // 1. CORTEX_PASSPHRASE env var
 // 2. If unlock_method == "os_keyring": OS Keyring (falling back to /dev/tty if missing/unavailable)
 // 3. If unlock_method == "passphrase": /dev/tty prompt
