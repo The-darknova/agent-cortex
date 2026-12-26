@@ -63,8 +63,9 @@ type hranaRespItem struct {
 	Response *struct {
 		Type   string `json:"type"`
 		Result *struct {
-			Cols []hranaCol     `json:"cols"`
-			Rows [][]hranaValue `json:"rows"`
+			Cols             []hranaCol     `json:"cols"`
+			Rows             [][]hranaValue `json:"rows"`
+			AffectedRowCount int            `json:"affected_row_count"`
 		} `json:"result"`
 	} `json:"response"`
 	Error *struct {
@@ -175,8 +176,33 @@ func (b *TursoBackend) ensureSchema(ctx context.Context) error {
 }
 
 func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, nil, false)
+}
+
+func (b *TursoBackend) ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, expected, true)
+}
+
+func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState, checkExpected bool) error {
 	if err := b.ensureSchema(ctx); err != nil {
 		return err
+	}
+	if checkExpected {
+		expectedRaw := ""
+		if expected != nil {
+			expectedRaw = expected.ManifestJSON
+		}
+		chk, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT value FROM cortex_sync_meta WHERE key = 'manifest'`}})
+		if err != nil {
+			return err
+		}
+		curRaw := ""
+		if rows := getRows(chk, 0); len(rows) > 0 && len(rows[0]) > 0 {
+			curRaw = valStr(rows[0][0])
+		}
+		if curRaw != expectedRaw {
+			return ErrSyncConflict
+		}
 	}
 	now := store.NowUTC()
 	var stmts []hranaStmt
@@ -277,16 +303,33 @@ ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, 
 	if err != nil {
 		return err
 	}
-	stmts = append(stmts, hranaStmt{
-		SQL:  `INSERT INTO cortex_sync_meta(key, value) VALUES('manifest', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		Args: []hranaValue{textVal(string(mBytes))},
-	})
+	if checkExpected && expected != nil && expected.ManifestJSON != "" {
+		stmts = append(stmts, hranaStmt{
+			SQL:  `UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?`,
+			Args: []hranaValue{textVal(string(mBytes)), textVal(expected.ManifestJSON)},
+		})
+	} else {
+		stmts = append(stmts, hranaStmt{
+			SQL:  `INSERT INTO cortex_sync_meta(key, value) VALUES('manifest', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			Args: []hranaValue{textVal(string(mBytes))},
+		})
+	}
+	manifestStmtIdx := len(stmts) - 1
 	if !b.cfg.EncryptRemoteDB {
 		stmts = append(stmts, hranaStmt{SQL: `COMMIT`})
 	}
 
-	_, err = b.execPipeline(ctx, stmts)
-	return err
+	resp, err := b.execPipeline(ctx, stmts)
+	if err != nil {
+		return err
+	}
+	if checkExpected && expected != nil && expected.ManifestJSON != "" && manifestStmtIdx < len(resp.Results) {
+		item := resp.Results[manifestStmtIdx]
+		if item.Response != nil && item.Response.Result != nil && item.Response.Result.AffectedRowCount == 0 {
+			return ErrSyncConflict
+		}
+	}
+	return nil
 }
 
 func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
@@ -316,8 +359,10 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 	}
 
 	if rows := getRows(resp, 0); len(rows) > 0 && len(rows[0]) > 0 {
+		rawManifest := valStr(rows[0][0])
+		state.ManifestJSON = rawManifest
 		var m Manifest
-		if err := json.Unmarshal([]byte(valStr(rows[0][0])), &m); err == nil {
+		if err := json.Unmarshal([]byte(rawManifest), &m); err == nil {
 			state.UpdatedAt = m.UpdatedAt
 		}
 	}

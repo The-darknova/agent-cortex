@@ -96,22 +96,27 @@ func (b *S3Backend) buildURL(key string) (string, string, error) {
 }
 
 func (b *S3Backend) doSignedRequest(ctx context.Context, method, key string, body []byte) (int, []byte, error) {
+	code, _, respBody, err := b.doSignedRequestWithHeaders(ctx, method, key, body, nil)
+	return code, respBody, err
+}
+
+func (b *S3Backend) doSignedRequestWithHeaders(ctx context.Context, method, key string, body []byte, extraHeaders map[string]string) (int, http.Header, []byte, error) {
 	accessKey, secretKey, err := b.credentials()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	rawURL, region, err := b.buildURL(key)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 
 	now := time.Now().UTC()
@@ -124,6 +129,11 @@ func (b *S3Backend) doSignedRequest(ctx context.Context, method, key string, bod
 	req.Header.Set("x-amz-content-sha256", payloadHash)
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	for k, v := range extraHeaders {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
 	}
 
 	canonicalURI := u.EscapedPath()
@@ -165,15 +175,15 @@ func (b *S3Backend) doSignedRequest(ctx context.Context, method, key string, bod
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, resp.Header, nil, err
 	}
-	return resp.StatusCode, respBody, nil
+	return resp.StatusCode, resp.Header, respBody, nil
 }
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -183,6 +193,20 @@ func hmacSHA256(key []byte, data string) []byte {
 }
 
 func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error {
+	return b.pushWithHeaders(ctx, snapshot, vaultBytes, nil)
+}
+
+func (b *S3Backend) ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error {
+	var manifestHeaders map[string]string
+	if expected != nil && expected.ETag != "" {
+		manifestHeaders = map[string]string{"If-Match": expected.ETag}
+	} else if expected == nil || expected.UpdatedAt == "" {
+		manifestHeaders = map[string]string{"If-None-Match": "*"}
+	}
+	return b.pushWithHeaders(ctx, snapshot, vaultBytes, manifestHeaders)
+}
+
+func (b *S3Backend) pushWithHeaders(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, manifestHeaders map[string]string) error {
 	snapBlob, err := encodeSnapshot(snapshot, b.cfg.EncryptRemoteDB, b.passFn)
 	if err != nil {
 		return err
@@ -214,8 +238,10 @@ func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes
 	if err != nil {
 		return err
 	}
-	if code, body, err := b.doSignedRequest(ctx, http.MethodPut, b.objectKey("manifest.json"), mBytes); err != nil {
+	if code, _, body, err := b.doSignedRequestWithHeaders(ctx, http.MethodPut, b.objectKey("manifest.json"), mBytes, manifestHeaders); err != nil {
 		return fmt.Errorf("s3 put manifest: %w", err)
+	} else if code == http.StatusPreconditionFailed {
+		return ErrSyncConflict
 	} else if code < 200 || code >= 300 {
 		return fmt.Errorf("s3 put manifest HTTP %d: %s", code, strings.TrimSpace(string(body)))
 	}
@@ -225,9 +251,11 @@ func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes
 func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 	state := &RemoteState{}
 
-	if code, mBytes, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("manifest.json"), nil); err != nil {
+	if code, hdrs, mBytes, err := b.doSignedRequestWithHeaders(ctx, http.MethodGet, b.objectKey("manifest.json"), nil, nil); err != nil {
 		return nil, fmt.Errorf("s3 get manifest: %w", err)
 	} else if code == http.StatusOK {
+		state.ETag = hdrs.Get("ETag")
+		state.ManifestJSON = string(mBytes)
 		var m Manifest
 		if err := json.Unmarshal(mBytes, &m); err == nil {
 			state.UpdatedAt = m.UpdatedAt

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/store"
@@ -158,7 +159,21 @@ func newMemS3Server() (*memS3Server, *httptest.Server) {
 		switch r.Method {
 		case http.MethodPut:
 			b, _ := io.ReadAll(r.Body)
+			if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+				cur, exists := s.objects[r.URL.Path]
+				if !exists || `"`+SHA256Hex(cur)+`"` != ifMatch {
+					http.Error(w, "precondition failed", http.StatusPreconditionFailed)
+					return
+				}
+			}
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := s.objects[r.URL.Path]; exists {
+					http.Error(w, "precondition failed", http.StatusPreconditionFailed)
+					return
+				}
+			}
 			s.objects[r.URL.Path] = b
+			w.Header().Set("ETag", `"`+SHA256Hex(b)+`"`)
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			b, ok := s.objects[r.URL.Path]
@@ -166,6 +181,7 @@ func newMemS3Server() (*memS3Server, *httptest.Server) {
 				http.NotFound(w, r)
 				return
 			}
+			w.Header().Set("ETag", `"`+SHA256Hex(b)+`"`)
 			_, _ = w.Write(b)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -319,6 +335,31 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 				m.rules = map[string][]hranaValue{}
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = valStr(args[0])
+			case strings.Contains(sql, "UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?"):
+				affected := 0
+				if m.meta["manifest"] == valStr(args[1]) {
+					m.meta["manifest"] = valStr(args[0])
+					affected = 1
+				}
+				results = append(results, hranaRespItem{
+					Type: "ok",
+					Response: &struct {
+						Type   string `json:"type"`
+						Result *struct {
+							Cols             []hranaCol     `json:"cols"`
+							Rows             [][]hranaValue `json:"rows"`
+							AffectedRowCount int            `json:"affected_row_count"`
+						} `json:"result"`
+					}{
+						Type: "execute",
+						Result: &struct {
+							Cols             []hranaCol     `json:"cols"`
+							Rows             [][]hranaValue `json:"rows"`
+							AffectedRowCount int            `json:"affected_row_count"`
+						}{AffectedRowCount: affected},
+					},
+				})
+				continue
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
 				if v, ok := m.meta["manifest"]; ok {
 					rows = [][]hranaValue{{textVal(v)}}
@@ -384,15 +425,17 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 				Response: &struct {
 					Type   string `json:"type"`
 					Result *struct {
-						Cols []hranaCol     `json:"cols"`
-						Rows [][]hranaValue `json:"rows"`
+						Cols             []hranaCol     `json:"cols"`
+						Rows             [][]hranaValue `json:"rows"`
+						AffectedRowCount int            `json:"affected_row_count"`
 					} `json:"result"`
 				}{
 					Type: "execute",
 					Result: &struct {
-						Cols []hranaCol     `json:"cols"`
-						Rows [][]hranaValue `json:"rows"`
-					}{Rows: rows},
+						Cols             []hranaCol     `json:"cols"`
+						Rows             [][]hranaValue `json:"rows"`
+						AffectedRowCount int            `json:"affected_row_count"`
+					}{Rows: rows, AffectedRowCount: 1},
 				},
 			})
 		}
@@ -662,4 +705,209 @@ func TestTursoPlaintextPushCanonicalNameCollision(t *testing.T) {
 	if err != nil || got.Entity.ID != "E_NEW" || got.Entity.Summary != "new summary" {
 		t.Fatalf("PC A converged entity = (%+v, %v)", got, err)
 	}
+}
+
+func TestNoOpVaultMergeSkipsRewrite(t *testing.T) {
+	pw := []byte("noop-vault-pw")
+	passFn := func() ([]byte, error) { return append([]byte(nil), pw...), nil }
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+
+	v, err := vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase", CreateIfMissing: true, Keyring: nil})
+	if err != nil {
+		t.Setenv("CORTEX_PASSPHRASE", string(pw))
+		v, err = vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase", CreateIfMissing: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.Set("k1", "v1", "global", "d", nil, true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	// Encrypt identical payload with fresh random salt/nonce so ciphertext SHA-256 differs.
+	localBytes, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err := vault.EnvelopeDecrypt(localBytes, pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteBytes, err := vault.EnvelopeEncrypt(pt, pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if SHA256Hex(localBytes) == SHA256Hex(remoteBytes) {
+		t.Fatal("expected distinct ciphertexts due to random salt/nonce")
+	}
+
+	updated, err := MergeVaultFiles(vaultPath, remoteBytes, passFn)
+	if err != nil {
+		t.Fatalf("MergeVaultFiles: %v", err)
+	}
+	if updated {
+		t.Fatal("expected updated=false when decrypted payloads are identical")
+	}
+	afterBytes, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(localBytes, afterBytes) {
+		t.Fatal("vault.enc was rewritten despite identical decrypted payload")
+	}
+}
+
+func TestCaseOnlyAndUnicodeEntityMergeAndStore(t *testing.T) {
+	ctx := context.Background()
+	t1 := "2026-01-01T10:00:00.000000Z"
+	t2 := "2026-01-01T11:00:00.000000Z"
+
+	local := &SyncSnapshot{
+		SchemaVersion: 1,
+		DeviceID:      "DEV_A",
+		Entities: []store.Entity{
+			{ID: "E1", CanonicalName: "Homelab", Type: "env", Summary: "old", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_A", CreatedAt: t1, UpdatedAt: t1},
+			{ID: "E3", CanonicalName: "Ärger", Type: "note", Summary: "old u", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_A", CreatedAt: t1, UpdatedAt: t1},
+		},
+	}
+	remote := &SyncSnapshot{
+		SchemaVersion: 1,
+		DeviceID:      "DEV_B",
+		Entities: []store.Entity{
+			{ID: "E2", CanonicalName: "homelab", Type: "env", Summary: "new", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_B", CreatedAt: t2, UpdatedAt: t2},
+			{ID: "E4", CanonicalName: "ärger", Type: "note", Summary: "new u", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_B", CreatedAt: t2, UpdatedAt: t2},
+		},
+	}
+	merged := MergeSnapshots(local, remote)
+	if len(merged.Entities) != 2 {
+		t.Fatalf("expected 2 merged entities after case-folding, got %d: %+v", len(merged.Entities), merged.Entities)
+	}
+
+	// Local store Unicode case-folding.
+	cs, err := store.OpenCortex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	s1 := "upper"
+	s2 := "lower"
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{CanonicalName: "Ärger", Type: "note", Summary: &s1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{CanonicalName: "ärger", Type: "note", Summary: &s2}); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := cs.ListEntities(ctx, "")
+	if err != nil || len(ents) != 1 || ents[0].Summary != "lower" {
+		t.Fatalf("expected single Unicode case-folded entity, got %+v (err=%v)", ents, err)
+	}
+}
+
+func TestOptimisticPushConflictDetection(t *testing.T) {
+	ctx := context.Background()
+	snap := &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_A"}
+
+	t.Run("s3_412", func(t *testing.T) {
+		_, s3Srv := newMemS3Server()
+		defer s3Srv.Close()
+		t.Setenv("CORTEX_S3_ACCESS_KEY", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("CORTEX_S3_SECRET_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "s3"
+		cfg.EncryptRemoteDB = false
+		cfg.S3Endpoint = s3Srv.URL
+		cfg.S3Bucket = "bkt"
+		cfg.S3Region = "us-east-1"
+		cfg.S3Prefix = "lock"
+		cfg.S3UsePathStyle = true
+		be := NewS3Backend(cfg, nil)
+
+		if err := be.ConditionalPush(ctx, snap, nil, &RemoteState{}); err != nil {
+			t.Fatalf("initial push: %v", err)
+		}
+		stale, err := be.Pull(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Concurrent writer updates remote manifest.
+		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("expected ErrSyncConflict on stale ETag, got %v", err)
+		}
+	})
+
+	t.Run("ssh_manifest_and_lock", func(t *testing.T) {
+		sftpRoot := t.TempDir()
+		sshAddr, hostPub, clientSigner := startTestSFTPServer(t, sftpRoot)
+		host, portStr, _ := net.SplitHostPort(sshAddr)
+		sshPort, _ := strconv.Atoi(portStr)
+		remoteDir := filepath.Join(sftpRoot, "lock")
+		_ = os.MkdirAll(remoteDir, 0o700)
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "ssh"
+		cfg.EncryptRemoteDB = false
+		cfg.SSHHost = host
+		cfg.SSHPort = sshPort
+		cfg.SSHUser = "tester"
+		cfg.SSHRemoteDir = "lock"
+		be := NewSSHBackend(cfg, nil)
+		be.HostKeyCallback = ssh.FixedHostKey(hostPub)
+		be.AuthMethods = []ssh.AuthMethod{ssh.PublicKeys(clientSigner)}
+
+		if err := be.ConditionalPush(ctx, snap, nil, &RemoteState{}); err != nil {
+			t.Fatalf("initial ssh push: %v", err)
+		}
+		stale, err := be.Pull(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Active lockfile blocks push.
+		lockPath := filepath.Join(remoteDir, ".cortex-sync.lock")
+		_ = os.WriteFile(lockPath, []byte("busy"), 0o600)
+		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("expected ErrSyncConflict when lock exists, got %v", err)
+		}
+		_ = os.Remove(lockPath)
+		// Stale timestamp triggers conflict after concurrent push.
+		time.Sleep(5 * time.Millisecond)
+		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("expected ErrSyncConflict on stale SSH manifest, got %v", err)
+		}
+	})
+
+	t.Run("turso_cas", func(t *testing.T) {
+		_, tursoSrv := newMemTursoServer()
+		defer tursoSrv.Close()
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "turso"
+		cfg.EncryptRemoteDB = false
+		cfg.TursoURL = tursoSrv.URL
+		be := NewTursoBackend(cfg, nil)
+
+		if err := be.ConditionalPush(ctx, snap, nil, &RemoteState{}); err != nil {
+			t.Fatalf("initial turso push: %v", err)
+		}
+		stale, err := be.Pull(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("expected ErrSyncConflict on stale Turso manifest, got %v", err)
+		}
+	})
 }

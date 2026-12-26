@@ -281,6 +281,23 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 				m.rules = make(map[string][]accHranaValue)
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = accValStr(args[0])
+			case strings.Contains(sql, "UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?"):
+				affected := 0
+				if m.meta["manifest"] == accValStr(args[1]) {
+					m.meta["manifest"] = accValStr(args[0])
+					affected = 1
+				}
+				results = append(results, map[string]any{
+					"type": "ok",
+					"response": map[string]any{
+						"type": "execute",
+						"result": map[string]any{
+							"rows":               rows,
+							"affected_row_count": affected,
+						},
+					},
+				})
+				continue
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
 				if v, ok := m.meta["manifest"]; ok {
 					rows = [][]accHranaValue{{{Type: "text", Value: v}}}

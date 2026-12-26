@@ -14,6 +14,9 @@ import (
 
 const SnapshotSchemaVersion = 1
 
+// ErrSyncConflict indicates the remote manifest changed between pre-push Pull and Push.
+var ErrSyncConflict = errors.New("sync conflict: remote state changed concurrently")
+
 // SyncSnapshot is the portable knowledge snapshot exchanged with remote backends.
 type SyncSnapshot struct {
 	SchemaVersion int                 `json:"schema_version"`
@@ -27,10 +30,12 @@ type SyncSnapshot struct {
 
 // RemoteState represents pulled remote knowledge snapshot and ciphertext vault bytes.
 type RemoteState struct {
-	Snapshot   *SyncSnapshot
-	VaultBytes []byte
-	VaultHash  string
-	UpdatedAt  string
+	Snapshot     *SyncSnapshot
+	VaultBytes   []byte
+	VaultHash    string
+	UpdatedAt    string
+	ETag         string
+	ManifestJSON string
 }
 
 // BackendStatus describes remote sync connectivity and state.
@@ -61,6 +66,11 @@ type SyncBackend interface {
 	Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error
 	Pull(ctx context.Context) (*RemoteState, error)
 	Status(ctx context.Context) (*BackendStatus, error)
+}
+
+// OptimisticSyncBackend is implemented by backends supporting compare-and-swap Push.
+type OptimisticSyncBackend interface {
+	ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error
 }
 
 // NewBackend constructs the configured SyncBackend.
