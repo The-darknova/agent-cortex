@@ -15,6 +15,8 @@ Local-first, harness-agnostic shared knowledge factory, zero-exposure secrets br
 
 ## Build & Install
 
+Requires **Go 1.26+** (`go.mod` dependencies including `modernc.org/sqlite v1.64.0` and `golang.org/x/*` require Go 1.26.0).
+
 ```bash
 make check    # Run go vet, -race tests, CGO_ENABLED=0 tests, and static build
 make build    # Compile static bin/cortex (CGO_ENABLED=0 -trimpath -ldflags="-s -w")
