@@ -74,6 +74,9 @@ func newSecretCmd(app *App) *cobra.Command {
 			if secretVal == "" {
 				return NewExitError(2, "secret value must not be empty")
 			}
+			if len(secretVal) < 6 && !app.JSONMode {
+				_, _ = fmt.Fprintf(app.Stderr, "warning: secret %q is shorter than 6 characters and may cause over-redaction in cortex exec output\n", key)
+			}
 
 			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
 			if err != nil {

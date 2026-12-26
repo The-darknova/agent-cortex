@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/url"
 	"slices"
@@ -84,12 +85,38 @@ func buildPatterns(secrets []SecretValue, encodings []string) []scrubPattern {
 
 		if encSet["raw"] {
 			add(s.Value, repl)
+			if escHTML := jsonEscapeString(rawStr, true); escHTML != "" && escHTML != rawStr {
+				add([]byte(escHTML), repl)
+			}
+			if escPlain := jsonEscapeString(rawStr, false); escPlain != "" && escPlain != rawStr {
+				add([]byte(escPlain), repl)
+			}
+			if strings.Contains(rawStr, "\n") {
+				normLines := strings.ReplaceAll(rawStr, "\r\n", "\n")
+				for _, line := range strings.Split(normLines, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if len(trimmed) >= 8 {
+						add([]byte(trimmed), repl)
+					}
+				}
+			}
 		}
 		if encSet["base64"] {
-			add([]byte(base64.StdEncoding.EncodeToString(s.Value)), repl)
-			add([]byte(base64.RawStdEncoding.EncodeToString(s.Value)), repl)
-			add([]byte(base64.URLEncoding.EncodeToString(s.Value)), repl)
-			add([]byte(base64.RawURLEncoding.EncodeToString(s.Value)), repl)
+			b64Variants := []string{
+				base64.StdEncoding.EncodeToString(s.Value),
+				base64.RawStdEncoding.EncodeToString(s.Value),
+				base64.URLEncoding.EncodeToString(s.Value),
+				base64.RawURLEncoding.EncodeToString(s.Value),
+			}
+			for _, v := range b64Variants {
+				add([]byte(v), repl)
+				for _, width := range []int{76, 64} {
+					if len(v) > width {
+						add([]byte(wrapLines(v, width, "\n")), repl)
+						add([]byte(wrapLines(v, width, "\r\n")), repl)
+					}
+				}
+			}
 		}
 		if encSet["hex"] {
 			lower := hex.EncodeToString(s.Value)
@@ -103,6 +130,13 @@ func buildPatterns(secrets []SecretValue, encodings []string) []scrubPattern {
 			add([]byte(p), repl)
 			add([]byte(lowercasePercentHex(q)), repl)
 			add([]byte(lowercasePercentHex(p)), repl)
+			// Double URL-encoding variants.
+			qq := url.QueryEscape(q)
+			pp := url.PathEscape(p)
+			add([]byte(qq), repl)
+			add([]byte(pp), repl)
+			add([]byte(lowercasePercentHex(qq)), repl)
+			add([]byte(lowercasePercentHex(pp)), repl)
 		}
 	}
 
@@ -113,6 +147,39 @@ func buildPatterns(secrets []SecretValue, encodings []string) []scrubPattern {
 		return bytes.Compare(patterns[i].needle, patterns[j].needle) < 0
 	})
 	return patterns
+}
+
+func wrapLines(s string, width int, sep string) string {
+	if width <= 0 || len(s) <= width {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + (len(s)/width)*len(sep))
+	for i := 0; i < len(s); i += width {
+		if i > 0 {
+			b.WriteString(sep)
+		}
+		end := i + width
+		if end > len(s) {
+			end = len(s)
+		}
+		b.WriteString(s[i:end])
+	}
+	return b.String()
+}
+
+func jsonEscapeString(s string, escapeHTML bool) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(escapeHTML)
+	if err := enc.Encode(s); err != nil {
+		return ""
+	}
+	out := strings.TrimSuffix(buf.String(), "\n")
+	if len(out) >= 2 && out[0] == '"' && out[len(out)-1] == '"' {
+		return out[1 : len(out)-1]
+	}
+	return ""
 }
 
 func lowercasePercentHex(s string) string {
