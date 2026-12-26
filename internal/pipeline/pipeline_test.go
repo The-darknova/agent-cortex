@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -540,5 +541,59 @@ func TestScheduleSystemdAndCronBackends(t *testing.T) {
 	}
 	if strings.Contains(cronRunner.crontab, cronTag) || !strings.Contains(cronRunner.crontab, "/bin/backup") {
 		t.Fatalf("cron uninstall unexpected state: %q", cronRunner.crontab)
+	}
+}
+
+type failingSystemdRunner struct {
+	failOn string
+}
+
+func (f *failingSystemdRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
+	cmd := name + " " + strings.Join(args, " ")
+	if strings.Contains(cmd, f.failOn) {
+		return "", "simulated failure", errors.New("exit 1")
+	}
+	return "running\n", "", nil
+}
+
+func TestCronToOnCalendarLinesAndSystemdRollback(t *testing.T) {
+	cases := []struct {
+		cron string
+		want []string
+	}{
+		{"0 */6 * * *", []string{"*-*-* 00/6:00:00"}},
+		{"30 2 * * 0", []string{"Sun *-*-* 02:30:00"}},
+		{"15 9-17/2 1,15 * 1-5", []string{"*-*-01,15 09,11,13,15,17:15:00", "Mon..Fri *-*-* 09,11,13,15,17:15:00"}},
+		{"0 0 1-7 * 1-5", []string{"*-*-01..07 00:00:00", "Mon..Fri *-*-* 00:00:00"}},
+	}
+	_, hasAnalyze := exec.LookPath("systemd-analyze")
+	for _, tc := range cases {
+		got, err := CronToOnCalendarLines(tc.cron)
+		if err != nil {
+			t.Fatalf("CronToOnCalendarLines(%q) err: %v", tc.cron, err)
+		}
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+			t.Fatalf("CronToOnCalendarLines(%q) = %v, want %v", tc.cron, got, tc.want)
+		}
+		if hasAnalyze == nil {
+			for _, spec := range got {
+				if out, err := exec.Command("systemd-analyze", "calendar", spec).CombinedOutput(); err != nil {
+					t.Fatalf("systemd-analyze rejected %q (from %q): %v\n%s", spec, tc.cron, err, string(out))
+				}
+			}
+		}
+	}
+
+	// Rollback removes newly created unit/timer files if systemctl enable fails.
+	home := t.TempDir()
+	be := &SystemdBackend{Runner: &failingSystemdRunner{failOn: "enable"}, HomeDir: home}
+	if err := be.Install(context.Background(), "0 */6 * * *", "/usr/local/bin/cortex", "/etc/cortex/config.toml"); err == nil {
+		t.Fatal("expected install error when systemctl enable fails")
+	}
+	for _, name := range []string{"cortex-digest.service", "cortex-digest.timer"} {
+		p := filepath.Join(home, ".config/systemd/user", name)
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphan unit %s removed on failure, stat err=%v", p, err)
+		}
 	}
 }
