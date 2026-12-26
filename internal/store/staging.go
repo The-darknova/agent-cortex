@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -321,7 +322,9 @@ type UnprocessedChunk struct {
 	Workspace string `json:"workspace"`
 }
 
-// ListUnprocessedChunks returns up to limit unprocessed chunks ordered by (session_id, turn_index ASC).
+// ListUnprocessedChunks selects up to limit oldest unprocessed chunks FIFO by (created_at, id),
+// then sorts the selected batch by (session_id, turn_index, created_at, id) so intra-session
+// error-to-recovery pairing remains intact.
 func (s *StagingStore) ListUnprocessedChunks(ctx context.Context, limit int) ([]UnprocessedChunk, error) {
 	if limit <= 0 {
 		limit = 200
@@ -332,7 +335,7 @@ SELECT c.id, c.session_id, c.turn_index, c.role, c.content, c.tool_name, c.exit_
 FROM chunks c
 JOIN sessions s ON s.id = c.session_id
 WHERE c.processed = 0
-ORDER BY c.session_id ASC, c.turn_index ASC, c.created_at ASC
+ORDER BY c.created_at ASC, c.id ASC
 LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -357,7 +360,22 @@ LIMIT ?`, limit)
 		}
 		out = append(out, uc)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SessionID != out[j].SessionID {
+			return out[i].SessionID < out[j].SessionID
+		}
+		if out[i].TurnIndex != out[j].TurnIndex {
+			return out[i].TurnIndex < out[j].TurnIndex
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 // MarkChunksProcessed marks the specified chunk IDs as processed = 1.

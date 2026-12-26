@@ -343,3 +343,63 @@ func TestApplyMergedSnapshotMutualSwapAndRename(t *testing.T) {
 		t.Fatalf("expected alpha -> E2, got (%+v, %v)", gotAlpha, err)
 	}
 }
+
+func TestListUnprocessedChunksFIFOAndIntraSessionSort(t *testing.T) {
+	ctx := context.Background()
+	ss, err := OpenStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Insert older session "z-beta-old" (2 turns) and newer session "a-alpha-new" (2 turns).
+	oldChunks, err := ss.IngestChunks(ctx, "z-beta-old", "claude-code", "/repo", []ChunkInput{
+		{TurnIndex: 1, Role: "user", Content: "old turn 1"},
+		{TurnIndex: 2, Role: "assistant", Content: "old turn 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newChunks, err := ss.IngestChunks(ctx, "a-alpha-new", "claude-code", "/repo", []ChunkInput{
+		{TurnIndex: 1, Role: "user", Content: "new turn 1"},
+		{TurnIndex: 2, Role: "assistant", Content: "new turn 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Set explicit timestamps so z-beta-old is strictly older than a-alpha-new.
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T01:00:00.000000Z' WHERE id = ?`, oldChunks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T01:00:01.000000Z' WHERE id = ?`, oldChunks[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T05:00:00.000000Z' WHERE id = ?`, newChunks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T05:00:01.000000Z' WHERE id = ?`, newChunks[1].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// With limit=2, oldest session z-beta-old must be selected instead of alphabetically earlier a-alpha-new.
+	batch2, err := ss.ListUnprocessedChunks(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch2) != 2 || batch2[0].SessionID != "z-beta-old" || batch2[1].SessionID != "z-beta-old" {
+		t.Fatalf("expected FIFO z-beta-old chunks, got %+v", batch2)
+	}
+	if batch2[0].TurnIndex != 1 || batch2[1].TurnIndex != 2 {
+		t.Fatalf("expected intra-session turn order 1,2, got %d,%d", batch2[0].TurnIndex, batch2[1].TurnIndex)
+	}
+
+	// With limit=4, returned batch is sorted by (session_id, turn_index).
+	batch4, err := ss.ListUnprocessedChunks(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch4) != 4 || batch4[0].SessionID != "a-alpha-new" || batch4[2].SessionID != "z-beta-old" {
+		t.Fatalf("expected intra-session grouping sort on full batch, got %+v", batch4)
+	}
+}
