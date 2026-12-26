@@ -30,13 +30,14 @@ TMP_OUT="$(mktemp)"
 TMP_ERR="$(mktemp)"
 trap 'rm -f "$TMP_OUT" "$TMP_ERR"' EXIT
 
-# Preserve separate stdout and stderr streams while capturing output for ingestion.
+# Preserve separate stdout and stderr streams synchronously (no async FIFO race).
 set +e
-"$@" > >(tee "$TMP_OUT") 2> >(tee "$TMP_ERR" >&2)
+"$@" >"$TMP_OUT" 2>"$TMP_ERR"
 STATUS=$?
 set -e
 
 if [ -s "$TMP_OUT" ]; then
+  cat "$TMP_OUT"
   run_ingest \
     --harness generic \
     --session "$SESSION_ID" \
@@ -47,6 +48,7 @@ if [ -s "$TMP_OUT" ]; then
     --stdin <"$TMP_OUT"
 fi
 if [ -s "$TMP_ERR" ]; then
+  cat "$TMP_ERR" >&2
   run_ingest \
     --harness generic \
     --session "$SESSION_ID" \
