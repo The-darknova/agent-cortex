@@ -17,7 +17,9 @@ const (
 
 var (
 	// ErrAuthDenied indicates vault passphrase resolution or authentication failed (exit code 3).
-	ErrAuthDenied = errors.New("vault authentication denied: no passphrase available")
+	ErrAuthDenied = errors.New("vault authentication denied")
+	// ErrNoPassphrase indicates no passphrase was provided via env, keyring, or TTY.
+	ErrNoPassphrase = fmt.Errorf("%w: no passphrase available", ErrAuthDenied)
 )
 
 // Keyring abstracts OS secret storage for unit testing.
@@ -104,20 +106,20 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 	}
 
 	if !opts.AllowInteractive || opts.TTY == nil {
-		return nil, false, ErrAuthDenied
+		return nil, false, ErrNoPassphrase
 	}
 
 	if opts.Creating {
 		p1, perr := opts.TTY.ReadPassphrase("New shared vault passphrase: ")
 		if perr != nil || len(p1) == 0 {
 			clear(p1)
-			return nil, true, ErrAuthDenied
+			return nil, true, ErrNoPassphrase
 		}
 		p2, cerr := opts.TTY.ReadPassphrase("Confirm shared vault passphrase: ")
 		if cerr != nil {
 			clear(p1)
 			clear(p2)
-			return nil, true, ErrAuthDenied
+			return nil, true, ErrNoPassphrase
 		}
 		match := bytes.Equal(p1, p2)
 		clear(p2)
@@ -134,7 +136,7 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 	p, perr := opts.TTY.ReadPassphrase("Vault passphrase: ")
 	if perr != nil || len(p) == 0 {
 		clear(p)
-		return nil, true, ErrAuthDenied
+		return nil, true, ErrNoPassphrase
 	}
 	return p, true, nil
 }
