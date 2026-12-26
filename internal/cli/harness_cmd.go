@@ -87,6 +87,7 @@ func newHarnessCmd(app *App) *cobra.Command {
 		watchHarness   string
 		watchPollFlag  string
 		watchOnceFlag  bool
+		watchFlushEOF  bool
 		watchRoleFlag  string
 		watchWorkspace string
 	)
@@ -147,6 +148,7 @@ func newHarnessCmd(app *App) *cobra.Command {
 				Targets:      targets,
 				PollInterval: pollInterval,
 				Once:         watchOnceFlag,
+				FlushEOF:     watchFlushEOF,
 				DefaultRole:  watchRoleFlag,
 				Workspace:    watchWorkspace,
 			})
@@ -166,6 +168,7 @@ func newHarnessCmd(app *App) *cobra.Command {
 	watchCmd.Flags().StringVar(&watchHarness, "harness", "generic", "Default harness name for watch targets without a prefix")
 	watchCmd.Flags().StringVar(&watchPollFlag, "poll", "", "Poll interval duration (default harnesses.watch_poll_seconds)")
 	watchCmd.Flags().BoolVar(&watchOnceFlag, "once", false, "Run a single scan cycle and exit")
+	watchCmd.Flags().BoolVar(&watchFlushEOF, "flush-eof", false, "Consume trailing non-newline-terminated bytes (for closed archive files only)")
 	watchCmd.Flags().StringVar(&watchRoleFlag, "role", "assistant", "Default role for plain-text log lines (user|assistant|tool)")
 	watchCmd.Flags().StringVar(&watchWorkspace, "workspace", "", "Workspace path recorded on ingested sessions")
 

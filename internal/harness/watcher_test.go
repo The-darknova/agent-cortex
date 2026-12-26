@@ -73,12 +73,12 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Depth 3 subdir should be ignored (walk max depth 2).
+	// Depth 3 subdir should now be discovered (walk max depth 6).
 	deep := filepath.Join(watchDir, "a", "b", "c")
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(deep, "too-deep.log"), []byte("too deep line\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(deep, "nested.log"), []byte("nested depth 3 line\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,11 +95,31 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Watch once failed: %v", err)
 	}
-	if sum.FilesScanned != 2 || sum.ChunksIngested != 3 {
-		t.Fatalf("got summary %+v, want files=2 ingested=3", sum)
+	// Partial line in agent.log must NOT be consumed in --once mode without FlushEOF.
+	if sum.FilesScanned != 3 || sum.ChunksIngested != 3 {
+		t.Fatalf("got summary %+v, want files=3 ingested=3", sum)
 	}
 
-	// Verify cursor persistence: second run ingests 0 duplicates.
+	// Completing the partial line with a newline ingests it intact.
+	lf, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lf.WriteString(" finished\n"); err != nil {
+		_ = lf.Close()
+		t.Fatal(err)
+	}
+	_ = lf.Close()
+
+	sumDone, err := Watch(ctx, ss, opts)
+	if err != nil {
+		t.Fatalf("Watch once after newline failed: %v", err)
+	}
+	if sumDone.ChunksIngested != 1 {
+		t.Fatalf("expected 1 completed line ingested, got %+v", sumDone)
+	}
+
+	// Verify cursor persistence: next run ingests 0 duplicates.
 	sum2, err := Watch(ctx, ss, opts)
 	if err != nil {
 		t.Fatalf("second Watch once failed: %v", err)
@@ -131,8 +151,8 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 4 {
-		t.Fatalf("total staging chunks = %d, want 4", total)
+	if total != 5 {
+		t.Fatalf("total staging chunks = %d, want 5", total)
 	}
 
 	// State file must be mode 0600.
@@ -275,5 +295,28 @@ finished:
 	hits, err := ss.SearchLog(context.Background(), "half-written", "codex", 5)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("SearchLog(half-written) = (%v, %v), want 1 hit", hits, err)
+	}
+}
+
+func TestParseNativeHarnessJSONPayloads(t *testing.T) {
+	// Claude Code transcript JSONL
+	cc := `{"type":"assistant","sessionId":"cc-sess-1","cwd":"/work/repo","message":{"role":"assistant","content":[{"type":"text","text":"Checked service status"}]}}`
+	in, meta, ok := ParseHarnessJSONLine(cc, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cc-sess-1" || meta.Workspace != "/work/repo" || in[0].Content != "Checked service status" || in[0].Role != "assistant" {
+		t.Fatalf("Claude transcript parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Gemini CLI hook payload
+	gem := `{"session_id":"gem-42","prompt":"check logs","prompt_response":"all clear"}`
+	in, meta, ok = ParseHarnessJSONLine(gem, "user", "", nil)
+	if !ok || len(in) != 2 || meta.SessionID != "gem-42" || in[0].Role != "user" || in[1].Content != "all clear" {
+		t.Fatalf("Gemini hook parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Codex hook payload
+	cdx := `{"type":"agent-turn-complete","thread-id":"cdx-7","cwd":"/repo","last-assistant-message":"tests green"}`
+	in, meta, ok = ParseHarnessJSONLine(cdx, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cdx-7" || in[0].Content != "tests green" {
+		t.Fatalf("Codex hook parse = (%+v, %+v, %v)", in, meta, ok)
 	}
 }

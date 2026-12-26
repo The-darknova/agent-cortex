@@ -8,32 +8,53 @@ if [ "$#" -gt 0 ]; then
   shift
 fi
 
+run_ingest() {
+  if [ "${CORTEX_HOOK_DEBUG:-0}" = "1" ]; then
+    cortex ingest "$@"
+  else
+    cortex ingest "$@" >/dev/null 2>&1 || true
+  fi
+}
+
 if [ "$#" -eq 0 ]; then
-  # Read stdin directly when piped.
-  cortex ingest \
+  run_ingest \
     --harness generic \
     --session "$SESSION_ID" \
     --workspace "$PWD" \
     --role tool \
-    --stdin >/dev/null 2>&1 || true
+    --stdin
   exit 0
 fi
 
 TMP_OUT="$(mktemp)"
-trap 'rm -f "$TMP_OUT"' EXIT
+TMP_ERR="$(mktemp)"
+trap 'rm -f "$TMP_OUT" "$TMP_ERR"' EXIT
 
+# Preserve separate stdout and stderr streams while capturing output for ingestion.
 set +e
-"$@" 2>&1 | tee "$TMP_OUT"
-STATUS="${PIPESTATUS[0]}"
+"$@" > >(tee "$TMP_OUT") 2> >(tee "$TMP_ERR" >&2)
+STATUS=$?
 set -e
 
-cortex ingest \
-  --harness generic \
-  --session "$SESSION_ID" \
-  --workspace "$PWD" \
-  --role tool \
-  --tool "$1" \
-  --exit-code "$STATUS" \
-  --stdin <"$TMP_OUT" >/dev/null 2>&1 || true
+if [ -s "$TMP_OUT" ]; then
+  run_ingest \
+    --harness generic \
+    --session "$SESSION_ID" \
+    --workspace "$PWD" \
+    --role tool \
+    --tool "$1" \
+    --exit-code "$STATUS" \
+    --stdin <"$TMP_OUT"
+fi
+if [ -s "$TMP_ERR" ]; then
+  run_ingest \
+    --harness generic \
+    --session "$SESSION_ID" \
+    --workspace "$PWD" \
+    --role tool \
+    --tool "$1" \
+    --exit-code "$STATUS" \
+    --stdin <"$TMP_ERR"
+fi
 
 exit "$STATUS"

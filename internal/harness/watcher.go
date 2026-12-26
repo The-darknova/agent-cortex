@@ -31,6 +31,7 @@ type WatchOptions struct {
 	Targets      []WatchTarget
 	PollInterval time.Duration
 	Once         bool
+	FlushEOF     bool
 	DefaultRole  string
 	Workspace    string
 	StatePath    string
@@ -61,14 +62,6 @@ type fileCursor struct {
 type watcherState struct {
 	Version int                   `json:"version"`
 	Files   map[string]fileCursor `json:"files"`
-}
-
-type watchJSONLine struct {
-	TurnIndex *int    `json:"turn_index"`
-	Role      string  `json:"role"`
-	Content   *string `json:"content"`
-	ToolName  string  `json:"tool_name"`
-	ExitCode  *int    `json:"exit_code"`
 }
 
 var allowedWatchExts = map[string]bool{
@@ -216,7 +209,7 @@ func scanWatchTargets(ctx context.Context, ss *store.StagingStore, state *watche
 			seen[canon] = struct{}{}
 
 			report.FilesScanned++
-			ingested, changed, err := ingestFileDelta(ctx, ss, state, canon, target.Harness, opts.Workspace, defaultRole, opts.Once)
+			ingested, changed, err := ingestFileDelta(ctx, ss, state, canon, target.Harness, opts.Workspace, defaultRole, opts.FlushEOF)
 			if changed {
 				dirty = true
 			}
@@ -268,7 +261,7 @@ func discoverWatchFiles(root string, strict bool) ([]string, error) {
 		}
 		depth := strings.Count(filepath.ToSlash(rel), "/")
 		if d.IsDir() {
-			if depth >= 2 {
+			if depth >= 6 {
 				return filepath.SkipDir
 			}
 			return nil
@@ -369,9 +362,17 @@ func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcher
 		advance = int64(idx + 1)
 	}
 
-	inputs := parseWatchLines(consumable, defaultRole)
+	inputs, meta := parseWatchLines(consumable, defaultRole)
+	sessionID := cur.SessionID
+	if meta.SessionID != "" {
+		sessionID = meta.SessionID
+	}
+	ws := workspace
+	if ws == "" && meta.Workspace != "" {
+		ws = meta.Workspace
+	}
 	if len(inputs) > 0 {
-		chunks, err := ss.IngestChunks(ctx, cur.SessionID, harnessName, workspace, inputs)
+		chunks, err := ss.IngestChunks(ctx, sessionID, harnessName, ws, inputs)
 		if err != nil {
 			return 0, changed, fmt.Errorf("ingest %q: %w", canonPath, err)
 		}
@@ -384,45 +385,31 @@ func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcher
 	return ingested, true, nil
 }
 
-func parseWatchLines(data []byte, defaultRole string) []store.ChunkInput {
+func parseWatchLines(data []byte, defaultRole string) ([]store.ChunkInput, ParsedMeta) {
 	lines := bytes.Split(data, []byte{'\n'})
 	inputs := make([]store.ChunkInput, 0, len(lines))
+	var firstMeta ParsedMeta
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(string(rawLine))
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "{") {
-			var obj watchJSONLine
-			if err := json.Unmarshal([]byte(line), &obj); err == nil && obj.Content != nil {
-				content := *obj.Content
-				if strings.TrimSpace(content) == "" {
-					continue
-				}
-				role := strings.TrimSpace(obj.Role)
-				if role == "" {
-					role = defaultRole
-				}
-				turnIdx := 0
-				if obj.TurnIndex != nil {
-					turnIdx = *obj.TurnIndex
-				}
-				inputs = append(inputs, store.ChunkInput{
-					TurnIndex: turnIdx,
-					Role:      role,
-					Content:   content,
-					ToolName:  strings.TrimSpace(obj.ToolName),
-					ExitCode:  obj.ExitCode,
-				})
-				continue
+		if parsed, meta, ok := ParseHarnessJSONLine(line, defaultRole, "", nil); ok {
+			if firstMeta.SessionID == "" && meta.SessionID != "" {
+				firstMeta.SessionID = meta.SessionID
 			}
+			if firstMeta.Workspace == "" && meta.Workspace != "" {
+				firstMeta.Workspace = meta.Workspace
+			}
+			inputs = append(inputs, parsed...)
+			continue
 		}
 		inputs = append(inputs, store.ChunkInput{
 			Role:    defaultRole,
 			Content: line,
 		})
 	}
-	return inputs
+	return inputs, firstMeta
 }
 
 func loadWatcherState(path string) (*watcherState, error) {
