@@ -224,24 +224,32 @@ func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes
 
 func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 	state := &RemoteState{}
+	var (
+		manifest    Manifest
+		hasManifest bool
+	)
 
 	if code, mBytes, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("manifest.json"), nil); err != nil {
 		return nil, fmt.Errorf("s3 get manifest: %w", err)
 	} else if code == http.StatusOK {
-		var m Manifest
-		if err := json.Unmarshal(mBytes, &m); err == nil {
-			state.UpdatedAt = m.UpdatedAt
+		if err := json.Unmarshal(mBytes, &manifest); err != nil {
+			return nil, fmt.Errorf("s3 decode manifest: %w", err)
 		}
+		hasManifest = true
+		state.UpdatedAt = manifest.UpdatedAt
 	} else if code != http.StatusNotFound {
 		return nil, fmt.Errorf("s3 get manifest HTTP %d: %s", code, strings.TrimSpace(string(mBytes)))
 	}
 
+	if b.cfg.EncryptRemoteDB && hasManifest && !manifest.Encrypted {
+		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
+	}
+
 	names := []string{b.snapshotFilename()}
-	if b.cfg.EncryptRemoteDB {
-		names = append(names, "cortex-snapshot.json")
-	} else {
+	if !b.cfg.EncryptRemoteDB {
 		names = append(names, "cortex-snapshot.enc")
 	}
+	foundSnap := false
 	for _, n := range names {
 		code, blob, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey(n), nil)
 		if err != nil {
@@ -253,12 +261,30 @@ func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 		if code != http.StatusOK {
 			return nil, fmt.Errorf("s3 get %s HTTP %d: %s", n, code, strings.TrimSpace(string(blob)))
 		}
+		if hasManifest && manifest.SnapshotSHA256 != "" {
+			if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+				return nil, fmt.Errorf("s3 snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+			}
+		}
 		snap, err := decodeSnapshot(blob, b.passFn)
 		if err != nil {
 			return nil, err
 		}
 		state.Snapshot = snap
+		foundSnap = true
 		break
+	}
+	if b.cfg.EncryptRemoteDB && !foundSnap {
+		code, _, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("cortex-snapshot.json"), nil)
+		if err != nil {
+			return nil, fmt.Errorf("s3 check plaintext snapshot: %w", err)
+		}
+		if code == http.StatusOK {
+			return nil, errors.New("refusing plaintext downgrade: sync.encrypt_remote_db is enabled but only cortex-snapshot.json exists remotely")
+		}
+		if code != http.StatusNotFound {
+			return nil, fmt.Errorf("s3 check cortex-snapshot.json HTTP %d", code)
+		}
 	}
 
 	code, vBlob, err := b.doSignedRequest(ctx, http.MethodGet, b.objectKey("vault.enc"), nil)
@@ -266,8 +292,12 @@ func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, fmt.Errorf("s3 get vault.enc: %w", err)
 	}
 	if code == http.StatusOK && len(vBlob) > 0 {
+		actualHash := SHA256Hex(vBlob)
+		if hasManifest && manifest.VaultSHA256 != "" && actualHash != manifest.VaultSHA256 {
+			return nil, fmt.Errorf("s3 vault.enc SHA-256 mismatch: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
+		}
 		state.VaultBytes = vBlob
-		state.VaultHash = SHA256Hex(vBlob)
+		state.VaultHash = actualHash
 	} else if code != http.StatusNotFound && code != http.StatusOK {
 		return nil, fmt.Errorf("s3 get vault.enc HTTP %d: %s", code, strings.TrimSpace(string(vBlob)))
 	}

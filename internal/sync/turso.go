@@ -315,11 +315,20 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, err
 	}
 
+	var (
+		manifest    Manifest
+		hasManifest bool
+	)
 	if rows := getRows(resp, 0); len(rows) > 0 && len(rows[0]) > 0 {
-		var m Manifest
-		if err := json.Unmarshal([]byte(valStr(rows[0][0])), &m); err == nil {
-			state.UpdatedAt = m.UpdatedAt
+		if err := json.Unmarshal([]byte(valStr(rows[0][0])), &manifest); err != nil {
+			return nil, fmt.Errorf("turso decode manifest: %w", err)
 		}
+		hasManifest = true
+		state.UpdatedAt = manifest.UpdatedAt
+	}
+
+	if b.cfg.EncryptRemoteDB && hasManifest && !manifest.Encrypted {
+		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
 	}
 
 	if rows := getRows(resp, 1); len(rows) > 0 && len(rows[0]) >= 2 {
@@ -328,8 +337,16 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 			if err != nil {
 				return nil, fmt.Errorf("decode remote vault base64: %w", err)
 			}
+			actualHash := SHA256Hex(vb)
+			storedHash := valStr(rows[0][1])
+			if storedHash != "" && actualHash != storedHash {
+				return nil, fmt.Errorf("turso vault.enc SHA-256 mismatch against stored sha256: got %s, stored %s", actualHash, storedHash)
+			}
+			if hasManifest && manifest.VaultSHA256 != "" && actualHash != manifest.VaultSHA256 {
+				return nil, fmt.Errorf("turso vault.enc SHA-256 mismatch against manifest: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
+			}
 			state.VaultBytes = vb
-			state.VaultHash = valStr(rows[0][1])
+			state.VaultHash = actualHash
 		}
 	}
 
@@ -338,6 +355,11 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 			blob, err := base64.StdEncoding.DecodeString(valStr(rows[0][0]))
 			if err != nil {
 				return nil, fmt.Errorf("decode remote encrypted snapshot: %w", err)
+			}
+			if hasManifest && manifest.SnapshotSHA256 != "" {
+				if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+					return nil, fmt.Errorf("turso snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+				}
 			}
 			snap, err := decodeSnapshot(blob, b.passFn)
 			if err != nil {

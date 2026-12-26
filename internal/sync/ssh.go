@@ -195,35 +195,57 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 	}()
 
 	state := &RemoteState{}
+	var (
+		manifest    Manifest
+		hasManifest bool
+	)
 
 	if mBytes, err := sftpReadOptional(sftpClient, path.Join(remoteDir, "manifest.json")); err != nil {
 		return nil, err
 	} else if len(mBytes) > 0 {
-		var m Manifest
-		if err := json.Unmarshal(mBytes, &m); err == nil {
-			state.UpdatedAt = m.UpdatedAt
+		if err := json.Unmarshal(mBytes, &manifest); err != nil {
+			return nil, fmt.Errorf("ssh decode manifest: %w", err)
 		}
+		hasManifest = true
+		state.UpdatedAt = manifest.UpdatedAt
 	}
 
-	// Support reading whichever snapshot format exists remotely (.enc or .json), preferring configured mode.
+	if b.cfg.EncryptRemoteDB && hasManifest && !manifest.Encrypted {
+		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
+	}
+
 	names := []string{b.snapshotFilename()}
-	if b.cfg.EncryptRemoteDB {
-		names = append(names, "cortex-snapshot.json")
-	} else {
+	if !b.cfg.EncryptRemoteDB {
 		names = append(names, "cortex-snapshot.enc")
 	}
+	foundSnap := false
 	for _, n := range names {
 		blob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, n))
 		if err != nil {
 			return nil, err
 		}
 		if len(blob) > 0 {
+			if hasManifest && manifest.SnapshotSHA256 != "" {
+				if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+					return nil, fmt.Errorf("ssh snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+				}
+			}
 			snap, err := decodeSnapshot(blob, b.passFn)
 			if err != nil {
 				return nil, err
 			}
 			state.Snapshot = snap
+			foundSnap = true
 			break
+		}
+	}
+	if b.cfg.EncryptRemoteDB && !foundSnap {
+		plainBlob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, "cortex-snapshot.json"))
+		if err != nil {
+			return nil, err
+		}
+		if len(plainBlob) > 0 {
+			return nil, errors.New("refusing plaintext downgrade: sync.encrypt_remote_db is enabled but only cortex-snapshot.json exists remotely")
 		}
 	}
 
@@ -232,8 +254,12 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, err
 	}
 	if len(vaultBlob) > 0 {
+		actualHash := SHA256Hex(vaultBlob)
+		if hasManifest && manifest.VaultSHA256 != "" && actualHash != manifest.VaultSHA256 {
+			return nil, fmt.Errorf("ssh vault.enc SHA-256 mismatch: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
+		}
 		state.VaultBytes = vaultBlob
-		state.VaultHash = SHA256Hex(vaultBlob)
+		state.VaultHash = actualHash
 	}
 	return state, nil
 }
