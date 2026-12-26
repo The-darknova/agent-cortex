@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/zalando/go-keyring"
@@ -74,6 +75,7 @@ type PassphraseOptions struct {
 	AllowInteractive bool
 	Keyring          Keyring
 	TTY              TTYPrompt
+	WarnWriter       io.Writer
 }
 
 // DefaultPassphraseOptions returns production defaults for interactive CLI commands.

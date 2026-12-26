@@ -75,6 +75,13 @@ func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
 	if !exists && !opts.CreateIfMissing {
 		return nil, fmt.Errorf("vault %q: %w", path, os.ErrNotExist)
 	}
+	if exists && info.Mode().Perm()&0o077 != 0 {
+		warnW := opts.WarnWriter
+		if warnW == nil {
+			warnW = os.Stderr
+		}
+		_, _ = fmt.Fprintf(warnW, "warning: vault %q has overly permissive mode %04o; run chmod 600 %q\n", path, info.Mode().Perm(), path)
+	}
 
 	if !exists {
 		createOpts := opts
