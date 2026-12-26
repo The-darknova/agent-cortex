@@ -21,6 +21,7 @@ func newSecretCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "secret",
 		Short: "Manage zero-exposure encrypted vault secrets (never exports plaintext)",
+		RunE:  parentSubcommandRunE,
 	}
 
 	var (
