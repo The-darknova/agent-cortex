@@ -57,6 +57,7 @@ func newExecCmd(app *App) *cobra.Command {
 						TTY:              app.tty(),
 					})
 				},
+				Stdin:  app.Stdin,
 				Stdout: app.Stdout,
 				Stderr: app.Stderr,
 			})

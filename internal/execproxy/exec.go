@@ -54,6 +54,7 @@ type Options struct {
 	OpenCortex func() (*store.CortexStore, error)
 	OpenVault  func() (*vault.Vault, error)
 
+	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -210,6 +211,8 @@ func Run(ctx context.Context, opts Options) (int, error) {
 
 	if opts.StdinSecret != "" {
 		cmd.Stdin = strings.NewReader(secretValues[opts.StdinSecret].Value)
+	} else if opts.Stdin != nil {
+		cmd.Stdin = opts.Stdin
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -221,13 +224,13 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	waitErr := cmd.Wait()
 	flushOutErr := scrubOut.Flush()
 	flushErrErr := scrubErr.Flush()
+	if flushOutErr != nil {
+		return 1, &ExecError{Code: 1, Err: flushOutErr}
+	}
+	if flushErrErr != nil {
+		return 1, &ExecError{Code: 1, Err: flushErrErr}
+	}
 	if waitErr == nil {
-		if flushOutErr != nil {
-			return 1, &ExecError{Code: 1, Err: flushOutErr}
-		}
-		if flushErrErr != nil {
-			return 1, &ExecError{Code: 1, Err: flushErrErr}
-		}
 		return 0, nil
 	}
 
