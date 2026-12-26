@@ -542,3 +542,148 @@ func TestScheduleSystemdAndCronBackends(t *testing.T) {
 		t.Fatalf("cron uninstall unexpected state: %q", cronRunner.crontab)
 	}
 }
+
+func TestReviewDiffSafeEditConflictReconcileAndRejectionSuppression(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Core.DataDir = dataDir
+	cfg.Pipeline.AutoMergeConfidence = 0.85
+	cfg.Sync.Backend = "none"
+
+	cs, err := store.OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	ss, err := store.OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Seed user_direct entity and rule.
+	origSum := "Original user summary"
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{
+		CanonicalName: "jena",
+		Type:          "host",
+		Summary:       &origSum,
+		Attributes:    map[string]string{"os": "arch"},
+		Source:        "user_direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origRule, err := cs.AddRule(ctx, store.AddRuleInput{
+		Category: "constraint",
+		Title:    "Deploy rule",
+		Content:  "Original constraint",
+		Scope:    "global",
+		Source:   "user_direct",
+		Status:   "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue conflicting entity_review and conflicting rule proposal via digest.
+	if _, err := ss.IngestChunks(ctx, "s-rev", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "conflicting updates"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				{CanonicalName: "jena", Type: "vm", Summary: "Proposed VM", Attributes: map[string]string{"os": "ubuntu", "gpu": "4090"}, Confidence: 0.99},
+			},
+			RulesUpsert: []RuleCandidate{
+				{Category: "constraint", Title: "Deploy rule", Content: "Updated constraint", Scope: "global", Confidence: 0.99},
+			},
+		},
+	}
+	res1, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: w})
+	if err != nil || res1.PendingQueued != 2 {
+		t.Fatalf("RunDigest 1 = (%+v, %v), want PendingQueued=2", res1, err)
+	}
+
+	// Interactive review renders diff lines and skips both.
+	var outBuf bytes.Buffer
+	if _, err := RunInteractiveReview(ctx, cs, strings.NewReader("s\ns\n"), &outBuf); err != nil {
+		t.Fatalf("RunInteractiveReview skip: %v", err)
+	}
+	outText := outBuf.String()
+	if !strings.Contains(outText, `diff attr[os]: "arch" -> "ubuntu"`) || !strings.Contains(outText, `diff rule`) {
+		t.Fatalf("expected field-level diffs in review output:\n%s", outText)
+	}
+
+	pending, err := cs.ListPendingReview(ctx)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending = (%+v, %v), want 2", pending, err)
+	}
+	var entItem, ruleItem store.Rule
+	for _, it := range pending {
+		if it.Category == "entity_review" {
+			entItem = it
+		} else {
+			ruleItem = it
+		}
+	}
+
+	// Editing entity_review summary preserves user_direct type and existing os="arch" while adding non-conflicting gpu="4090".
+	if err := ResolveReviewItem(ctx, cs, &entItem, "edit", "Edited summary"); err != nil {
+		t.Fatalf("ResolveReviewItem edit entity: %v", err)
+	}
+	jena, err := cs.GetEntity(ctx, "jena")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jena.Entity.Type != "host" || jena.Entity.Summary != "Edited summary" || jena.Entity.Attributes["os"] != "arch" || jena.Entity.Attributes["gpu"] != "4090" {
+		t.Fatalf("entity_review edit did not preserve user_direct fields cleanly: %+v", jena.Entity)
+	}
+
+	// Approving conflicting rule reconciles existing rule in place without leaving two active rules.
+	if err := ResolveReviewItem(ctx, cs, &ruleItem, "approve", ""); err != nil {
+		t.Fatalf("ResolveReviewItem approve rule: %v", err)
+	}
+	activeRules, err := cs.ListRules(ctx, "", "active")
+	if err != nil || len(activeRules) != 1 || activeRules[0].ID != origRule.ID || activeRules[0].Content != "Updated constraint" {
+		t.Fatalf("expected single reconciled active rule, got %+v (err=%v)", activeRules, err)
+	}
+
+	// Reject a proposal and confirm digest suppresses re-queuing identical proposal, plus reopen works.
+	rejRule, err := cs.AddRule(ctx, store.AddRuleInput{
+		Category: "playbook", Title: "Rejected tip", Content: "Bad advice", Scope: "global", Source: "digest_auto", Status: "pending_review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ResolveReviewItem(ctx, cs, rejRule, "reject", ""); err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := cs.ListRejectedReview(ctx)
+	if err != nil || len(rejected) != 1 || rejected[0].ID != rejRule.ID {
+		t.Fatalf("ListRejectedReview = (%+v, %v)", rejected, err)
+	}
+
+	if _, err := ss.IngestChunks(ctx, "s-rev-2", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "same rejected advice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w2 := &mockWorker{
+		resp: &DigestResponse{
+			RulesUpsert: []RuleCandidate{
+				{Category: "playbook", Title: "Rejected tip", Content: "Bad advice", Scope: "global", Confidence: 0.50},
+			},
+		},
+	}
+	res2, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: w2})
+	if err != nil || res2.PendingQueued != 0 {
+		t.Fatalf("expected rejected proposal suppressed (PendingQueued=0), got (%+v, %v)", res2, err)
+	}
+
+	reopened, err := cs.ReopenRejectedReview(ctx, rejRule.ID)
+	if err != nil || reopened.Status != "pending_review" {
+		t.Fatalf("ReopenRejectedReview = (%+v, %v)", reopened, err)
+	}
+}

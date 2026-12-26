@@ -227,16 +227,25 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		}
 
 		if conflict || cand.Confidence < threshold {
-			res.PendingQueued++
-			if dryRun {
-				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", targetName, cand.Confidence, conflict))
-				continue
-			}
 			queued := cand
 			queued.CanonicalName = targetName
 			rawJSON, err := json.Marshal(queued)
 			if err != nil {
 				return err
+			}
+			if !dryRun {
+				rejected, rerr := cs.HasRejectedRuleProposal(ctx, "entity_review", "global", targetName, string(rawJSON))
+				if rerr != nil {
+					return rerr
+				}
+				if rejected {
+					continue
+				}
+			}
+			res.PendingQueued++
+			if dryRun {
+				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", targetName, cand.Confidence, conflict))
+				continue
 			}
 			conf := cand.Confidence
 			if _, err := cs.AddRule(ctx, store.AddRuleInput{
@@ -379,14 +388,23 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			continue
 		}
 
+		rawJSON, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		if !dryRun {
+			rejected, rerr := cs.HasRejectedRuleProposal(ctx, "refinement_review", "global", tt+":"+target, string(rawJSON))
+			if rerr != nil {
+				return rerr
+			}
+			if rejected {
+				continue
+			}
+		}
 		res.PendingQueued++
 		if dryRun {
 			res.Plan = append(res.Plan, fmt.Sprintf("queue refinement_review: %s:%s (conf=%.2f)", tt, target, ref.Confidence))
 			continue
-		}
-		rawJSON, err := json.Marshal(ref)
-		if err != nil {
-			return err
 		}
 		conf := ref.Confidence
 		if _, err := cs.AddRule(ctx, store.AddRuleInput{
@@ -438,6 +456,15 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 		return nil
 	}
 	if conflict || rc.Confidence < threshold {
+		if !dryRun {
+			rejected, rerr := cs.HasRejectedRuleProposal(ctx, cat, scope, title, content)
+			if rerr != nil {
+				return rerr
+			}
+			if rejected {
+				return nil
+			}
+		}
 		res.PendingQueued++
 		if dryRun {
 			res.Plan = append(res.Plan, fmt.Sprintf("queue rule (%s): %s (conf=%.2f conflict=%t)", cat, title, rc.Confidence, conflict))

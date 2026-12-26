@@ -16,11 +16,13 @@ func init() {
 
 func newReviewCmd(app *App) *cobra.Command {
 	var (
-		listFlag    bool
-		approveID   string
-		rejectID    string
-		editID      string
-		editContent string
+		listFlag         bool
+		listRejectedFlag bool
+		reopenID         string
+		approveID        string
+		rejectID         string
+		editID           string
+		editContent      string
 	)
 
 	cmd := &cobra.Command{
@@ -30,6 +32,12 @@ func newReviewCmd(app *App) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			modeCount := 0
 			if listFlag {
+				modeCount++
+			}
+			if listRejectedFlag {
+				modeCount++
+			}
+			if reopenID != "" {
 				modeCount++
 			}
 			if approveID != "" {
@@ -42,7 +50,7 @@ func newReviewCmd(app *App) *cobra.Command {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return NewExitError(2, "--list, --approve, --reject, and --edit are mutually exclusive")
+				return NewExitError(2, "--list, --list-rejected, --reopen, --approve, --reject, and --edit are mutually exclusive")
 			}
 			if editID != "" && strings.TrimSpace(editContent) == "" {
 				return NewExitError(2, "--edit requires non-empty --content")
@@ -57,13 +65,20 @@ func newReviewCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = cs.Close() }()
 
-			if listFlag {
-				items, err := cs.ListPendingReview(cmd.Context())
+			if listFlag || listRejectedFlag {
+				var items []store.Rule
+				key := "pending"
+				if listRejectedFlag {
+					key = "rejected"
+					items, err = cs.ListRejectedReview(cmd.Context())
+				} else {
+					items, err = cs.ListPendingReview(cmd.Context())
+				}
 				if err != nil {
 					return WrapExitError(1, err)
 				}
 				if app.JSONMode {
-					return WriteJSON(app.Stdout, map[string]any{"pending": items})
+					return WriteJSON(app.Stdout, map[string]any{key: items})
 				}
 				if len(items) == 0 {
 					_, err = fmt.Fprintln(app.Stdout, "none")
@@ -76,6 +91,21 @@ func newReviewCmd(app *App) *cobra.Command {
 					}
 				}
 				return nil
+			}
+
+			if reopenID != "" {
+				item, err := cs.ReopenRejectedReview(cmd.Context(), reopenID)
+				if errors.Is(err, store.ErrNotFound) {
+					return WrapExitError(1, fmt.Errorf("review item %q not found", reopenID))
+				}
+				if err != nil {
+					return WrapExitError(1, err)
+				}
+				if app.JSONMode {
+					return WriteJSON(app.Stdout, map[string]any{"id": item.ID, "status": item.Status})
+				}
+				_, err = fmt.Fprintf(app.Stdout, "id=%s status=%s\n", item.ID, item.Status)
+				return err
 			}
 
 			if approveID != "" || rejectID != "" || editID != "" {
@@ -124,6 +154,8 @@ func newReviewCmd(app *App) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&listFlag, "list", false, "List pending_review items")
+	cmd.Flags().BoolVar(&listRejectedFlag, "list-rejected", false, "List rejected review items")
+	cmd.Flags().StringVar(&reopenID, "reopen", "", "Reopen a rejected review item back to pending_review")
 	cmd.Flags().StringVar(&approveID, "approve", "", "Approve a pending_review item by ID")
 	cmd.Flags().StringVar(&rejectID, "reject", "", "Reject a pending_review item by ID")
 	cmd.Flags().StringVar(&editID, "edit", "", "Edit and approve a pending_review item by ID")
