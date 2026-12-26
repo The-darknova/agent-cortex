@@ -531,6 +531,16 @@ func TestPhase2BlackBoxAcceptance(t *testing.T) {
 		if strings.Contains(res.Stdout, "SPOOFED") {
 			t.Fatalf("relative ./sh spoof executed!")
 		}
+
+		// Prepending spoofDir to caller PATH MUST also be blocked with exit 3.
+		hijackEnv := append(append([]string(nil), env...), "PATH="+spoofDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		res = h.runWith("", hijackEnv, "", "exec", "--env", "TOK={{secret:sh_only}}", "--", "sh")
+		if res.Code != 3 {
+			t.Fatalf("expected exit 3 for PATH-hijacked sh, got %d (stdout=%q stderr=%q)", res.Code, res.Stdout, res.Stderr)
+		}
+		if strings.Contains(res.Stdout, "SPOOFED") {
+			t.Fatalf("PATH-hijacked sh executed!")
+		}
 	})
 
 	t.Run("TargetEntityAndStdinSecretDelivery", func(t *testing.T) {

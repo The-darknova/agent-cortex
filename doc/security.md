@@ -22,6 +22,6 @@
 
 ## Execution Broker (`cortex exec`)
 
-- **Canonical `allowed_bins` Enforcement**: Resolves target commands via `exec.LookPath` + `filepath.EvalSymlinks`. Bare binary allowlist entries (e.g. `curl`) require the executed command to resolve via `PATH` to the identical canonical file, blocking `./curl` or `/tmp/curl` spoofing with exit code `3`.
+- **Canonical `allowed_bins` Enforcement**: `cortex secret set` and `cortex secret import` pin `--allow-bin` entries to canonical symlink-resolved absolute paths (warning if resolved outside trusted system directories `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). At execution time, `cortex exec` resolves target commands via `exec.LookPath` + `filepath.EvalSymlinks`; legacy bare binary allowlist entries resolve strictly within trusted system directories (never caller `PATH`), blocking `./curl`, `/tmp/curl`, and `PATH` hijacking with exit code `3`.
 - **Environment Scrubbing**: Strips `CORTEX_PASSPHRASE` and Cortex LLM/sync credential variables from the inherited child environment unless explicitly bound by `--env`.
 - **Streaming Multi-Encoding Output Scrubber**: Buffers up to `maxPatternLen - 1` trailing bytes across `Write()` calls and replaces every injected secret in `raw`, `base64` (`StdEncoding`, `RawStdEncoding`, `URLEncoding`, `RawURLEncoding`), `hex` (lower/upper), and `url` (`QueryEscape`, `PathEscape`, plus lowercase `%xx` variants) with `[REDACTED:<key>]`. `Flush()` is called unconditionally on both `stdout` and `stderr` before propagating the child process exit code.
