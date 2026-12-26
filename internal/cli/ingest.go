@@ -31,6 +31,7 @@ func newIngestCmd(app *App) *cobra.Command {
 		exitCodeFlag  int
 		stdinFlag     bool
 		fileFlag      string
+		dedupeFlag    bool
 	)
 
 	cmd := &cobra.Command{
@@ -87,7 +88,7 @@ func newIngestCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = ss.Close() }()
 
-			chunks, err := ss.IngestChunks(cmd.Context(), sessionFlag, harnessFlag, workspaceFlag, inputs)
+			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), sessionFlag, harnessFlag, workspaceFlag, inputs, dedupeFlag)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -124,6 +125,7 @@ func newIngestCmd(app *App) *cobra.Command {
 	cmd.Flags().IntVar(&exitCodeFlag, "exit-code", 0, "Command exit code (omit for NULL)")
 	cmd.Flags().BoolVar(&stdinFlag, "stdin", false, "Read JSONL or plain text from stdin")
 	cmd.Flags().StringVar(&fileFlag, "file", "", "Read JSONL from file path")
+	cmd.Flags().BoolVar(&dedupeFlag, "dedupe", false, "Skip chunks whose (session_id, content_hash) already exists")
 	return cmd
 }
 

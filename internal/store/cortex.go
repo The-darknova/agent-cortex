@@ -187,6 +187,21 @@ WHERE id = ?`,
 		if alias == "" {
 			continue
 		}
+		if !in.ForceAliases {
+			var ownerID, ownerName string
+			aerr := tx.QueryRowContext(ctx, `
+SELECT e.id, e.canonical_name
+FROM entity_aliases a
+JOIN entities e ON e.id = a.entity_id
+WHERE a.alias = ? AND a.deleted_at IS NULL AND e.deleted_at IS NULL
+LIMIT 1`, alias).Scan(&ownerID, &ownerName)
+			if aerr == nil && ownerID != entityID {
+				return nil, fmt.Errorf("alias %q is already assigned to entity %q (pass --force to reassign)", alias, ownerName)
+			}
+			if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+				return nil, fmt.Errorf("check existing alias %q: %w", alias, aerr)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
 VALUES(?, ?, ?, ?, NULL)
@@ -445,6 +460,30 @@ func (s *CortexStore) AddRule(ctx context.Context, in AddRuleInput) (*Rule, erro
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if !in.AllowDuplicate && status == "active" && !IsInternalReviewCategory(category) {
+		var existing Rule
+		qerr := tx.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'active'
+  AND category = ?
+  AND scope = ?
+  AND LOWER(title) = LOWER(?)
+  AND content = ?
+ORDER BY created_at ASC
+LIMIT 1`, category, scope, title, content).Scan(
+			&existing.ID, &existing.Category, &existing.Title, &existing.Content, &existing.Scope,
+			&existing.Confidence, &existing.Source, &existing.Status, &existing.DeviceID, &existing.CreatedAt, &existing.UpdatedAt,
+		)
+		if qerr == nil {
+			return &existing, nil
+		}
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("check duplicate rule: %w", qerr)
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)

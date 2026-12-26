@@ -47,6 +47,7 @@ func newEntityCmd(app *App) *cobra.Command {
 		setSummary string
 		setAttrs   []string
 		setAliases []string
+		setForce   bool
 	)
 	setCmd := &cobra.Command{
 		Use:   "set <name>",
@@ -78,6 +79,7 @@ func newEntityCmd(app *App) *cobra.Command {
 				Summary:       sumPtr,
 				Attributes:    attrs,
 				Aliases:       setAliases,
+				ForceAliases:  setForce,
 				Source:        "user_direct",
 			})
 			if err != nil {
@@ -93,6 +95,7 @@ func newEntityCmd(app *App) *cobra.Command {
 	setCmd.Flags().StringVar(&setSummary, "summary", "", "Entity summary")
 	setCmd.Flags().StringArrayVar(&setAttrs, "attr", nil, "Attribute k=v")
 	setCmd.Flags().StringArrayVar(&setAliases, "alias", nil, "Alias for this entity")
+	setCmd.Flags().BoolVar(&setForce, "force", false, "Allow reassigning an active alias from another entity")
 
 	var listType string
 	listCmd := &cobra.Command{
