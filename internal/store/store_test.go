@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -341,5 +342,47 @@ func TestApplyMergedSnapshotMutualSwapAndRename(t *testing.T) {
 	gotAlpha, err := cs.GetEntity(ctx, "alpha")
 	if err != nil || gotAlpha.Entity.ID != "E2" {
 		t.Fatalf("expected alpha -> E2, got (%+v, %v)", gotAlpha, err)
+	}
+}
+
+func TestRelationsCRUDAndTombstone(t *testing.T) {
+	ctx := context.Background()
+	cs, err := OpenCortex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	_, _ = cs.SetEntity(ctx, SetEntityInput{CanonicalName: "app-api", Type: "service", Aliases: []string{"api"}})
+	_, _ = cs.SetEntity(ctx, SetEntityInput{CanonicalName: "pg-main", Type: "database", Aliases: []string{"db"}})
+
+	// Self-loop rejected.
+	if _, err := cs.AddRelation(ctx, AddRelationInput{From: "api", RelationType: "depends_on", To: "app-api"}); err == nil {
+		t.Fatal("expected self-loop rejection")
+	}
+
+	// Add via aliases and verify upsert idempotency on same edge.
+	r1, err := cs.AddRelation(ctx, AddRelationInput{From: "api", RelationType: "depends_on", To: "db", Metadata: map[string]any{"port": "5432"}})
+	if err != nil {
+		t.Fatalf("AddRelation: %v", err)
+	}
+	r2, err := cs.AddRelation(ctx, AddRelationInput{From: "app-api", RelationType: "depends_on", To: "pg-main", Metadata: map[string]any{"port": "5433"}})
+	if err != nil || r2.ID != r1.ID || r2.Metadata["port"] != "5433" {
+		t.Fatalf("expected upsert on identical edge, got (%+v, %v)", r2, err)
+	}
+
+	list, err := cs.ListRelations(ctx, "db", "depends_on")
+	if err != nil || len(list) != 1 || list[0].FromEntityName != "app-api" || list[0].ToEntityName != "pg-main" {
+		t.Fatalf("ListRelations = (%+v, %v)", list, err)
+	}
+
+	if err := cs.DeleteRelation(ctx, r1.ID); err != nil {
+		t.Fatalf("DeleteRelation: %v", err)
+	}
+	if err := cs.DeleteRelation(ctx, r1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on second delete, got %v", err)
+	}
+	if after, err := cs.ListRelations(ctx, "", ""); err != nil || len(after) != 0 {
+		t.Fatalf("expected 0 active relations after delete, got (%+v, %v)", after, err)
 	}
 }

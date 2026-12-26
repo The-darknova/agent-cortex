@@ -406,6 +406,168 @@ LIMIT 1`, q).Scan(&entityID)
 	return tx.Commit()
 }
 
+// AddRelation creates or updates a directed relation between two active entities
+// (resolved by canonical name or alias), rejecting self-loops and empty relation types.
+func (s *CortexStore) AddRelation(ctx context.Context, in AddRelationInput) (*RelationView, error) {
+	relType := strings.TrimSpace(in.RelationType)
+	if relType == "" {
+		return nil, errors.New("relation type must not be empty")
+	}
+	fromDetail, err := s.GetEntity(ctx, in.From)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("from entity %q: %w", in.From, ErrNotFound)
+		}
+		return nil, err
+	}
+	toDetail, err := s.GetEntity(ctx, in.To)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("to entity %q: %w", in.To, ErrNotFound)
+		}
+		return nil, err
+	}
+	if fromDetail.Entity.ID == toDetail.Entity.ID {
+		return nil, errors.New("self-loop relations are not allowed")
+	}
+
+	meta := in.Metadata
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal relation metadata: %w", err)
+	}
+
+	now := NowUTC()
+	var existingID string
+	err = s.db.QueryRowContext(ctx, `
+SELECT id FROM relations
+WHERE from_entity_id = ? AND to_entity_id = ? AND LOWER(relation_type) = LOWER(?) AND deleted_at IS NULL
+LIMIT 1`, fromDetail.Entity.ID, toDetail.Entity.ID, relType).Scan(&existingID)
+	if err == nil {
+		if _, uerr := s.db.ExecContext(ctx, `
+UPDATE relations
+SET relation_type = ?, metadata = ?, device_id = ?, updated_at = ?
+WHERE id = ?`, relType, string(metaJSON), s.deviceID, now, existingID); uerr != nil {
+			return nil, fmt.Errorf("update relation: %w", uerr)
+		}
+		return &RelationView{
+			ID:             existingID,
+			FromEntityID:   fromDetail.Entity.ID,
+			FromEntityName: fromDetail.Entity.CanonicalName,
+			RelationType:   relType,
+			ToEntityID:     toDetail.Entity.ID,
+			ToEntityName:   toDetail.Entity.CanonicalName,
+			Metadata:       meta,
+			DeviceID:       s.deviceID,
+			UpdatedAt:      now,
+		}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	id := NewULID()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, NULL)`,
+		id, fromDetail.Entity.ID, relType, toDetail.Entity.ID, string(metaJSON), s.deviceID, now); err != nil {
+		return nil, fmt.Errorf("insert relation: %w", err)
+	}
+	return &RelationView{
+		ID:             id,
+		FromEntityID:   fromDetail.Entity.ID,
+		FromEntityName: fromDetail.Entity.CanonicalName,
+		RelationType:   relType,
+		ToEntityID:     toDetail.Entity.ID,
+		ToEntityName:   toDetail.Entity.CanonicalName,
+		Metadata:       meta,
+		DeviceID:       s.deviceID,
+		UpdatedAt:      now,
+	}, nil
+}
+
+// ListRelations returns active relations joined with canonical entity names,
+// optionally filtered by entity (canonical name or alias) and/or relation_type.
+func (s *CortexStore) ListRelations(ctx context.Context, entityFilter, typeFilter string) ([]RelationView, error) {
+	query := `
+SELECT r.id, r.from_entity_id, fe.canonical_name, r.relation_type, r.to_entity_id, te.canonical_name, r.metadata, r.device_id, r.updated_at
+FROM relations r
+JOIN entities fe ON fe.id = r.from_entity_id AND fe.deleted_at IS NULL
+JOIN entities te ON te.id = r.to_entity_id AND te.deleted_at IS NULL
+WHERE r.deleted_at IS NULL`
+	var args []any
+
+	if ef := strings.TrimSpace(entityFilter); ef != "" {
+		detail, err := s.GetEntity(ctx, ef)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("entity %q: %w", ef, ErrNotFound)
+			}
+			return nil, err
+		}
+		query += ` AND (r.from_entity_id = ? OR r.to_entity_id = ?)`
+		args = append(args, detail.Entity.ID, detail.Entity.ID)
+	}
+	if tf := strings.TrimSpace(typeFilter); tf != "" {
+		query += ` AND LOWER(r.relation_type) = LOWER(?)`
+		args = append(args, tf)
+	}
+	query += ` ORDER BY r.updated_at DESC, r.id DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []RelationView{}
+	for rows.Next() {
+		var (
+			rv      RelationView
+			metaRaw string
+		)
+		if err := rows.Scan(
+			&rv.ID, &rv.FromEntityID, &rv.FromEntityName, &rv.RelationType,
+			&rv.ToEntityID, &rv.ToEntityName, &metaRaw, &rv.DeviceID, &rv.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		rv.Metadata = map[string]any{}
+		if metaRaw != "" {
+			_ = json.Unmarshal([]byte(metaRaw), &rv.Metadata)
+		}
+		out = append(out, rv)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRelation soft-deletes (tombstones) a relation by ID.
+func (s *CortexStore) DeleteRelation(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrNotFound
+	}
+	now := NowUTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE relations
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE id = ? AND deleted_at IS NULL`, now, now, s.deviceID, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AddRule inserts a rule and indexes it into cortex_fts if active and non-internal.
 func (s *CortexStore) AddRule(ctx context.Context, in AddRuleInput) (*Rule, error) {
 	content := strings.TrimSpace(in.Content)

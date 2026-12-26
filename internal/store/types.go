@@ -178,6 +178,27 @@ type Relation struct {
 	DeletedAt    *string        `json:"deleted_at,omitempty"`
 }
 
+// AddRelationInput configures creating or updating a directed relation edge.
+type AddRelationInput struct {
+	From         string
+	RelationType string
+	To           string
+	Metadata     map[string]any
+}
+
+// RelationView enriches a Relation with resolved canonical entity names for display.
+type RelationView struct {
+	ID             string         `json:"id"`
+	FromEntityID   string         `json:"from_entity_id"`
+	FromEntityName string         `json:"from_entity_name"`
+	RelationType   string         `json:"relation_type"`
+	ToEntityID     string         `json:"to_entity_id"`
+	ToEntityName   string         `json:"to_entity_name"`
+	Metadata       map[string]any `json:"metadata"`
+	DeviceID       string         `json:"device_id"`
+	UpdatedAt      string         `json:"updated_at"`
+}
+
 type EntityDetail struct {
 	Entity    Entity     `json:"entity"`
 	Aliases   []string   `json:"aliases"`

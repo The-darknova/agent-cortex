@@ -38,7 +38,8 @@ func newEntityCmd(app *App) *cobra.Command {
 			if app.JSONMode {
 				return WriteJSON(app.Stdout, detail)
 			}
-			return printEntityDetailCompact(app, detail)
+			relViews, _ := cs.ListRelations(cmd.Context(), detail.Entity.CanonicalName, "")
+			return printEntityDetailCompact(app, detail, relViews)
 		},
 	}
 
@@ -86,7 +87,8 @@ func newEntityCmd(app *App) *cobra.Command {
 			if app.JSONMode {
 				return WriteJSON(app.Stdout, detail)
 			}
-			return printEntityDetailCompact(app, detail)
+			relViews, _ := cs.ListRelations(cmd.Context(), detail.Entity.CanonicalName, "")
+			return printEntityDetailCompact(app, detail, relViews)
 		},
 	}
 	setCmd.Flags().StringVar(&setType, "type", "", "Entity type")
@@ -156,7 +158,7 @@ func newEntityCmd(app *App) *cobra.Command {
 	return parent
 }
 
-func printEntityDetailCompact(app *App, d *store.EntityDetail) error {
+func printEntityDetailCompact(app *App, d *store.EntityDetail, relViews ...[]store.RelationView) error {
 	e := d.Entity
 	if _, err := fmt.Fprintf(app.Stdout, "id=%s name=%s type=%s source=%s confidence=%.2f\n", e.ID, e.CanonicalName, e.Type, e.Source, e.Confidence); err != nil {
 		return err
@@ -182,6 +184,15 @@ func printEntityDetailCompact(app *App, d *store.EntityDetail) error {
 			parts = append(parts, fmt.Sprintf("%s=%s", k, e.Attributes[k]))
 		}
 		if _, err := fmt.Fprintf(app.Stdout, "attrs=%s\n", strings.Join(parts, " ")); err != nil {
+			return err
+		}
+	}
+	if len(relViews) > 0 && len(relViews[0]) > 0 {
+		parts := make([]string, 0, len(relViews[0]))
+		for _, rv := range relViews[0] {
+			parts = append(parts, fmt.Sprintf("%s-[%s]->%s", rv.FromEntityName, rv.RelationType, rv.ToEntityName))
+		}
+		if _, err := fmt.Fprintf(app.Stdout, "relations=%s\n", strings.Join(parts, ", ")); err != nil {
 			return err
 		}
 	}
