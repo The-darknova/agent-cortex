@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -200,6 +201,15 @@ func (a *App) OpenStaging() (*store.StagingStore, error) {
 		return nil, WrapExitError(1, err)
 	}
 	return ss, nil
+}
+
+// parentSubcommandRunE prints help when a parent command group is invoked with no args,
+// and exits 2 when passed an unknown subcommand name.
+func parentSubcommandRunE(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return NewExitError(2, fmt.Sprintf("unknown command %q for %q", args[0], cmd.CommandPath()))
+	}
+	return cmd.Help()
 }
 
 // Execute runs the CLI with os.Args[1:] and standard I/O streams, returning the exit code.

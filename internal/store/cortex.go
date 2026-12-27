@@ -126,7 +126,32 @@ WHERE LOWER(canonical_name) = LOWER(?)
 LIMIT 1`, name).Scan(&entityID, &existingTyp, &existingSum, &existingRaw, &existingCnf, &createdAt)
 	if err == nil {
 		found = true
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// SQLite LOWER() only folds ASCII; fall back to Unicode case-folding via Go strings.ToLower.
+		targetFold := strings.ToLower(name)
+		rows, qerr := tx.QueryContext(ctx, `SELECT id, canonical_name, type, summary, attributes, confidence, created_at FROM entities`)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var rid, rname, rtyp, rsum, rraw, rcat string
+			var rcnf float64
+			if serr := rows.Scan(&rid, &rname, &rtyp, &rsum, &rraw, &rcnf, &rcat); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			if strings.ToLower(rname) == targetFold {
+				entityID, existingTyp, existingSum, existingRaw, existingCnf, createdAt = rid, rtyp, rsum, rraw, rcnf, rcat
+				found = true
+				break
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	} else {
 		return nil, err
 	}
 
@@ -136,6 +161,11 @@ LIMIT 1`, name).Scan(&entityID, &existingTyp, &existingSum, &existingRaw, &exist
 	}
 	for k, v := range in.Attributes {
 		attrs[k] = v
+	}
+	for _, k := range in.UnsetAttributes {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			delete(attrs, trimmed)
+		}
 	}
 	attrsJSON, err := json.Marshal(attrs)
 	if err != nil {
@@ -187,6 +217,52 @@ WHERE id = ?`,
 		if alias == "" {
 			continue
 		}
+		targetFold := strings.ToLower(alias)
+		type aliasMatch struct {
+			alias     string
+			ownerID   string
+			ownerName string
+		}
+		var matches []aliasMatch
+		arows, aerr := tx.QueryContext(ctx, `
+SELECT a.alias, e.id, e.canonical_name
+FROM entity_aliases a
+JOIN entities e ON e.id = a.entity_id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+		if aerr != nil {
+			return nil, fmt.Errorf("check existing alias %q: %w", alias, aerr)
+		}
+		for arows.Next() {
+			var ra, oid, oname string
+			if serr := arows.Scan(&ra, &oid, &oname); serr != nil {
+				_ = arows.Close()
+				return nil, fmt.Errorf("scan existing alias %q: %w", alias, serr)
+			}
+			if strings.ToLower(ra) == targetFold {
+				matches = append(matches, aliasMatch{alias: ra, ownerID: oid, ownerName: oname})
+			}
+		}
+		if rerr := arows.Err(); rerr != nil {
+			_ = arows.Close()
+			return nil, fmt.Errorf("iterate existing alias %q: %w", alias, rerr)
+		}
+		_ = arows.Close()
+
+		for _, m := range matches {
+			if m.ownerID != entityID && !in.ForceAliases {
+				return nil, fmt.Errorf("alias %q is already assigned to entity %q (pass --force to reassign)", alias, m.ownerName)
+			}
+		}
+		for _, m := range matches {
+			if m.alias != alias {
+				if _, err := tx.ExecContext(ctx, `
+UPDATE entity_aliases
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE alias = ?`, now, now, s.deviceID, m.alias); err != nil {
+					return nil, fmt.Errorf("soft-delete conflicting alias %q: %w", m.alias, err)
+				}
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
 VALUES(?, ?, ?, ?, NULL)
@@ -197,6 +273,19 @@ ON CONFLICT(alias) DO UPDATE SET
     deleted_at = NULL`,
 			alias, entityID, now, s.deviceID); err != nil {
 			return nil, fmt.Errorf("upsert entity alias %q: %w", alias, err)
+		}
+	}
+	for _, rawAlias := range in.RemoveAliases {
+		alias := strings.TrimSpace(rawAlias)
+		if alias == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE entity_aliases
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE LOWER(alias) = LOWER(?) AND entity_id = ? AND deleted_at IS NULL`,
+			now, now, s.deviceID, alias, entityID); err != nil {
+			return nil, fmt.Errorf("remove entity alias %q: %w", alias, err)
 		}
 	}
 
@@ -227,6 +316,59 @@ FROM entities e
 JOIN entity_aliases a ON a.entity_id = e.id
 WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
 LIMIT 1`, q).Scan(&id)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// Fallback Unicode case-folding for non-ASCII canonical names and aliases.
+		targetFold := strings.ToLower(q)
+		rows, qerr := s.db.QueryContext(ctx, `SELECT id, canonical_name FROM entities WHERE deleted_at IS NULL`)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var rid, rname string
+			if serr := rows.Scan(&rid, &rname); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			if strings.ToLower(rname) == targetFold {
+				id = rid
+				err = nil
+				break
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+
+		if errors.Is(err, sql.ErrNoRows) {
+			arows, aerr := s.db.QueryContext(ctx, `
+SELECT e.id, a.alias
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+			if aerr != nil {
+				return nil, aerr
+			}
+			for arows.Next() {
+				var rid, ralias string
+				if serr := arows.Scan(&rid, &ralias); serr != nil {
+					_ = arows.Close()
+					return nil, serr
+				}
+				if strings.ToLower(ralias) == targetFold {
+					id = rid
+					err = nil
+					break
+				}
+			}
+			if rerr := arows.Err(); rerr != nil {
+				_ = arows.Close()
+				return nil, rerr
+			}
+			_ = arows.Close()
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -384,6 +526,14 @@ SELECT id FROM entities
 WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL
 LIMIT 1`, q).Scan(&entityID)
 	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `
+SELECT e.id
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
+LIMIT 1`, q).Scan(&entityID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
@@ -404,6 +554,168 @@ LIMIT 1`, q).Scan(&entityID)
 		return err
 	}
 	return tx.Commit()
+}
+
+// AddRelation creates or updates a directed relation between two active entities
+// (resolved by canonical name or alias), rejecting self-loops and empty relation types.
+func (s *CortexStore) AddRelation(ctx context.Context, in AddRelationInput) (*RelationView, error) {
+	relType := strings.TrimSpace(in.RelationType)
+	if relType == "" {
+		return nil, errors.New("relation type must not be empty")
+	}
+	fromDetail, err := s.GetEntity(ctx, in.From)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("from entity %q: %w", in.From, ErrNotFound)
+		}
+		return nil, err
+	}
+	toDetail, err := s.GetEntity(ctx, in.To)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("to entity %q: %w", in.To, ErrNotFound)
+		}
+		return nil, err
+	}
+	if fromDetail.Entity.ID == toDetail.Entity.ID {
+		return nil, errors.New("self-loop relations are not allowed")
+	}
+
+	meta := in.Metadata
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal relation metadata: %w", err)
+	}
+
+	now := NowUTC()
+	var existingID string
+	err = s.db.QueryRowContext(ctx, `
+SELECT id FROM relations
+WHERE from_entity_id = ? AND to_entity_id = ? AND LOWER(relation_type) = LOWER(?) AND deleted_at IS NULL
+LIMIT 1`, fromDetail.Entity.ID, toDetail.Entity.ID, relType).Scan(&existingID)
+	if err == nil {
+		if _, uerr := s.db.ExecContext(ctx, `
+UPDATE relations
+SET relation_type = ?, metadata = ?, device_id = ?, updated_at = ?
+WHERE id = ?`, relType, string(metaJSON), s.deviceID, now, existingID); uerr != nil {
+			return nil, fmt.Errorf("update relation: %w", uerr)
+		}
+		return &RelationView{
+			ID:             existingID,
+			FromEntityID:   fromDetail.Entity.ID,
+			FromEntityName: fromDetail.Entity.CanonicalName,
+			RelationType:   relType,
+			ToEntityID:     toDetail.Entity.ID,
+			ToEntityName:   toDetail.Entity.CanonicalName,
+			Metadata:       meta,
+			DeviceID:       s.deviceID,
+			UpdatedAt:      now,
+		}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	id := NewULID()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, NULL)`,
+		id, fromDetail.Entity.ID, relType, toDetail.Entity.ID, string(metaJSON), s.deviceID, now); err != nil {
+		return nil, fmt.Errorf("insert relation: %w", err)
+	}
+	return &RelationView{
+		ID:             id,
+		FromEntityID:   fromDetail.Entity.ID,
+		FromEntityName: fromDetail.Entity.CanonicalName,
+		RelationType:   relType,
+		ToEntityID:     toDetail.Entity.ID,
+		ToEntityName:   toDetail.Entity.CanonicalName,
+		Metadata:       meta,
+		DeviceID:       s.deviceID,
+		UpdatedAt:      now,
+	}, nil
+}
+
+// ListRelations returns active relations joined with canonical entity names,
+// optionally filtered by entity (canonical name or alias) and/or relation_type.
+func (s *CortexStore) ListRelations(ctx context.Context, entityFilter, typeFilter string) ([]RelationView, error) {
+	query := `
+SELECT r.id, r.from_entity_id, fe.canonical_name, r.relation_type, r.to_entity_id, te.canonical_name, r.metadata, r.device_id, r.updated_at
+FROM relations r
+JOIN entities fe ON fe.id = r.from_entity_id AND fe.deleted_at IS NULL
+JOIN entities te ON te.id = r.to_entity_id AND te.deleted_at IS NULL
+WHERE r.deleted_at IS NULL`
+	var args []any
+
+	if ef := strings.TrimSpace(entityFilter); ef != "" {
+		detail, err := s.GetEntity(ctx, ef)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("entity %q: %w", ef, ErrNotFound)
+			}
+			return nil, err
+		}
+		query += ` AND (r.from_entity_id = ? OR r.to_entity_id = ?)`
+		args = append(args, detail.Entity.ID, detail.Entity.ID)
+	}
+	if tf := strings.TrimSpace(typeFilter); tf != "" {
+		query += ` AND LOWER(r.relation_type) = LOWER(?)`
+		args = append(args, tf)
+	}
+	query += ` ORDER BY r.updated_at DESC, r.id DESC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []RelationView{}
+	for rows.Next() {
+		var (
+			rv      RelationView
+			metaRaw string
+		)
+		if err := rows.Scan(
+			&rv.ID, &rv.FromEntityID, &rv.FromEntityName, &rv.RelationType,
+			&rv.ToEntityID, &rv.ToEntityName, &metaRaw, &rv.DeviceID, &rv.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		rv.Metadata = map[string]any{}
+		if metaRaw != "" {
+			_ = json.Unmarshal([]byte(metaRaw), &rv.Metadata)
+		}
+		out = append(out, rv)
+	}
+	return out, rows.Err()
+}
+
+// DeleteRelation soft-deletes (tombstones) a relation by ID.
+func (s *CortexStore) DeleteRelation(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrNotFound
+	}
+	now := NowUTC()
+	res, err := s.db.ExecContext(ctx, `
+UPDATE relations
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE id = ? AND deleted_at IS NULL`, now, now, s.deviceID, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // AddRule inserts a rule and indexes it into cortex_fts if active and non-internal.
@@ -445,6 +757,30 @@ func (s *CortexStore) AddRule(ctx context.Context, in AddRuleInput) (*Rule, erro
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if !in.AllowDuplicate && status == "active" && !IsInternalReviewCategory(category) {
+		var existing Rule
+		qerr := tx.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'active'
+  AND category = ?
+  AND scope = ?
+  AND LOWER(title) = LOWER(?)
+  AND content = ?
+ORDER BY created_at ASC
+LIMIT 1`, category, scope, title, content).Scan(
+			&existing.ID, &existing.Category, &existing.Title, &existing.Content, &existing.Scope,
+			&existing.Confidence, &existing.Source, &existing.Status, &existing.DeviceID, &existing.CreatedAt, &existing.UpdatedAt,
+		)
+		if qerr == nil {
+			return &existing, nil
+		}
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("check duplicate rule: %w", qerr)
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)
@@ -982,6 +1318,7 @@ func (s *CortexStore) FindActiveRuleByKey(ctx context.Context, category, title, 
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
 FROM rules
 WHERE deleted_at IS NULL
+  AND status = 'active'
   AND category = ?
   AND LOWER(title) = LOWER(?)
   AND scope = ?
@@ -1044,11 +1381,20 @@ WHERE id = ? AND deleted_at IS NULL`, strings.TrimSpace(id)).Scan(
 
 // ListPendingReview returns all non-deleted pending_review rows including entity_review and refinement_review.
 func (s *CortexStore) ListPendingReview(ctx context.Context) ([]Rule, error) {
+	return s.listRulesByStatus(ctx, "pending_review")
+}
+
+// ListRejectedReview returns all non-deleted rejected rows including entity_review and refinement_review.
+func (s *CortexStore) ListRejectedReview(ctx context.Context) ([]Rule, error) {
+	return s.listRulesByStatus(ctx, "rejected")
+}
+
+func (s *CortexStore) listRulesByStatus(ctx context.Context, status string) ([]Rule, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
 FROM rules
-WHERE deleted_at IS NULL AND status = 'pending_review'
-ORDER BY created_at ASC, id ASC`)
+WHERE deleted_at IS NULL AND status = ?
+ORDER BY created_at ASC, id ASC`, status)
 	if err != nil {
 		return nil, err
 	}
@@ -1063,6 +1409,36 @@ ORDER BY created_at ASC, id ASC`)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ReopenRejectedReview moves a rejected review item back to pending_review.
+func (s *CortexStore) ReopenRejectedReview(ctx context.Context, id string) (*Rule, error) {
+	item, err := s.GetRuleByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if item.Status != "rejected" {
+		return nil, fmt.Errorf("item %q is not rejected (status=%s)", id, item.Status)
+	}
+	return s.UpdateRule(ctx, item.ID, "", "", "", "pending_review", "", nil)
+}
+
+// HasRejectedRuleProposal reports whether an identical proposal already exists with status='rejected'.
+func (s *CortexStore) HasRejectedRuleProposal(ctx context.Context, category, scope, title, content string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'rejected'
+  AND category = ?
+  AND scope = ?
+  AND LOWER(title) = LOWER(?)
+  AND content = ?`,
+		strings.TrimSpace(category), strings.TrimSpace(scope), strings.TrimSpace(title), strings.TrimSpace(content)).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // UpdateRule updates a rule's fields and refreshes cortex_fts transactionally.

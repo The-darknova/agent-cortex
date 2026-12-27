@@ -10,7 +10,7 @@ fi
 [ -n "$PAYLOAD" ] || exit 0
 
 SESSION_ID="${CODEX_SESSION_ID:-codex-default}"
-WORKSPACE="${PWD}"
+WORKSPACE="${CODEX_WORKSPACE:-}"
 
 if [ "${CORTEX_HOOK_DEBUG:-0}" = "1" ]; then
   printf '%s' "$PAYLOAD" | cortex ingest \

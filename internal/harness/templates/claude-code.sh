@@ -7,7 +7,7 @@ PAYLOAD="$(cat)"
 [ -n "$PAYLOAD" ] || exit 0
 
 SESSION_ID="${CLAUDE_SESSION_ID:-claude-default}"
-WORKSPACE="${CLAUDE_PROJECT_DIR:-$PWD}"
+WORKSPACE="${CLAUDE_PROJECT_DIR:-}"
 ROLE="${CORTEX_HOOK_ROLE:-assistant}"
 
 if [ "${CORTEX_HOOK_DEBUG:-0}" = "1" ]; then

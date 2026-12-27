@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,6 +150,13 @@ func TestValidationRules(t *testing.T) {
 		{"empty model", func(c *Config) { c.Pipeline.WorkerModel = "" }, "worker_model"},
 		{"confidence > 1", func(c *Config) { c.Pipeline.AutoMergeConfidence = 1.2 }, "auto_merge_confidence"},
 		{"confidence < 0", func(c *Config) { c.Pipeline.AutoMergeConfidence = -0.1 }, "auto_merge_confidence"},
+		{"confidence NaN", func(c *Config) { c.Pipeline.AutoMergeConfidence = math.NaN() }, "auto_merge_confidence"},
+		{"confidence Inf", func(c *Config) { c.Pipeline.AutoMergeConfidence = math.Inf(1) }, "auto_merge_confidence"},
+		{"empty api_key_env gemini", func(c *Config) { c.Pipeline.WorkerProvider = "gemini"; c.Pipeline.WorkerAPIKeyEnv = "" }, "worker_api_key_env"},
+		{"bad worker_base_url", func(c *Config) { c.Pipeline.WorkerBaseURL = "ftp://bad.host" }, "worker_base_url"},
+		{"bad s3_endpoint", func(c *Config) { c.Sync.S3Endpoint = "not-a-url" }, "s3_endpoint"},
+		{"bad turso_url", func(c *Config) { c.Sync.TursoURL = "ws://example.com" }, "turso_url"},
+		{"impossible cron feb 31", func(c *Config) { c.Pipeline.Schedule = "0 0 31 2 *" }, "impossible calendar date"},
 		{"max_chunks 0", func(c *Config) { c.Pipeline.MaxChunksPerDigest = 0 }, "max_chunks_per_digest"},
 		{"bad cron 4 fields", func(c *Config) { c.Pipeline.Schedule = "* * * *" }, "schedule"},
 		{"bad cron minute", func(c *Config) { c.Pipeline.Schedule = "60 * * * *" }, "schedule"},

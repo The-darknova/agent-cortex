@@ -366,6 +366,7 @@ func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcher
 	sessionID := cur.SessionID
 	if meta.SessionID != "" {
 		sessionID = meta.SessionID
+		cur.SessionID = meta.SessionID
 	}
 	ws := workspace
 	if ws == "" && meta.Workspace != "" {

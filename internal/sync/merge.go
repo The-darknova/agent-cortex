@@ -2,6 +2,7 @@ package sync
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/The-darknova/agent-cortex/internal/store"
 )
@@ -45,18 +46,25 @@ func MergeSnapshots(local, remote *SyncSnapshot) *store.MergedSnapshotData {
 		}
 	}
 
-	// Resolve canonical_name collisions across distinct entity IDs via LWW.
+	// Resolve canonical_name collisions (Unicode case-insensitive) across distinct entity IDs via LWW.
 	byName := make(map[string]store.Entity, len(byID))
 	remap := make(map[string]string)
-	for _, e := range byID {
-		cur, ok := byName[e.CanonicalName]
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		e := byID[id]
+		foldKey := strings.ToLower(e.CanonicalName)
+		cur, ok := byName[foldKey]
 		if !ok {
-			byName[e.CanonicalName] = e
+			byName[foldKey] = e
 			continue
 		}
 		if LWWWins(e.UpdatedAt, e.DeviceID, cur.UpdatedAt, cur.DeviceID) {
 			remap[cur.ID] = e.ID
-			byName[e.CanonicalName] = e
+			byName[foldKey] = e
 		} else {
 			remap[e.ID] = cur.ID
 		}

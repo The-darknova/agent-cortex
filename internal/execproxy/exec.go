@@ -18,6 +18,17 @@ import (
 var (
 	secretPlaceholderRe = regexp.MustCompile(`\{\{secret:([^}]+)\}\}`)
 
+	// TrustedSystemPathDirs restricts bare allowed_bins resolution to non-user-writable
+	// system directories so caller PATH hijacking cannot satisfy bare allowlist entries.
+	TrustedSystemPathDirs = []string{
+		"/usr/local/sbin",
+		"/usr/local/bin",
+		"/usr/sbin",
+		"/usr/bin",
+		"/sbin",
+		"/bin",
+	}
+
 	// Built-in sensitive Cortex env vars stripped from inherited child environment.
 	defaultStrippedEnvVars = map[string]struct{}{
 		"CORTEX_PASSPHRASE":    {},
@@ -54,6 +65,7 @@ type Options struct {
 	OpenCortex func() (*store.CortexStore, error)
 	OpenVault  func() (*vault.Vault, error)
 
+	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -210,6 +222,8 @@ func Run(ctx context.Context, opts Options) (int, error) {
 
 	if opts.StdinSecret != "" {
 		cmd.Stdin = strings.NewReader(secretValues[opts.StdinSecret].Value)
+	} else if opts.Stdin != nil {
+		cmd.Stdin = opts.Stdin
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -221,13 +235,13 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	waitErr := cmd.Wait()
 	flushOutErr := scrubOut.Flush()
 	flushErrErr := scrubErr.Flush()
+	if flushOutErr != nil {
+		return 1, &ExecError{Code: 1, Err: flushOutErr}
+	}
+	if flushErrErr != nil {
+		return 1, &ExecError{Code: 1, Err: flushErrErr}
+	}
 	if waitErr == nil {
-		if flushOutErr != nil {
-			return 1, &ExecError{Code: 1, Err: flushOutErr}
-		}
-		if flushErrErr != nil {
-			return 1, &ExecError{Code: 1, Err: flushErrErr}
-		}
 		return 0, nil
 	}
 
@@ -257,9 +271,87 @@ func ResolveBinary(cmd string) (resolved string, usedPathSearch bool, err error)
 	return eval, usedPathSearch, nil
 }
 
+// LookPathInDirs finds an executable regular file named name inside dirs only.
+func LookPathInDirs(name string, dirs []string) (string, error) {
+	if name == "" || strings.ContainsRune(name, filepath.Separator) {
+		return "", fmt.Errorf("invalid bare binary name %q", name)
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("executable %q not found in trusted system directories", name)
+}
+
+// ResolveAllowedBin resolves an allowlist entry into a canonical symlink-resolved absolute path.
+// Bare binary names are checked in TrustedSystemPathDirs first; if absent there, caller PATH
+// is consulted as a fallback with fromTrustedDir=false so the caller can warn the user.
+func ResolveAllowedBin(bin string) (canonical string, fromTrustedDir bool, err error) {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return "", false, errors.New("allowed binary must not be empty")
+	}
+	if strings.ContainsRune(bin, filepath.Separator) {
+		abs, err := filepath.Abs(bin)
+		if err != nil {
+			return "", false, err
+		}
+		eval, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", false, err
+		}
+		return eval, isInTrustedDirs(eval), nil
+	}
+
+	if tp, err := LookPathInDirs(bin, TrustedSystemPathDirs); err == nil {
+		eval, err := filepath.EvalSymlinks(tp)
+		if err != nil {
+			return "", false, err
+		}
+		return eval, true, nil
+	}
+
+	lp, err := exec.LookPath(bin)
+	if err != nil {
+		return "", false, err
+	}
+	abs, err := filepath.Abs(lp)
+	if err != nil {
+		return "", false, err
+	}
+	eval, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false, err
+	}
+	return eval, isInTrustedDirs(eval), nil
+}
+
+func isInTrustedDirs(canonPath string) bool {
+	for _, dir := range TrustedSystemPathDirs {
+		cleanDir := filepath.Clean(dir)
+		if filepath.Dir(canonPath) == cleanDir {
+			return true
+		}
+		if evalDir, err := filepath.EvalSymlinks(cleanDir); err == nil && filepath.Dir(canonPath) == evalDir {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckAllowedBins enforces canonical binary allowlisting for a secret entry.
 // Bare binary names in allowedBins require the executed command to be resolved via PATH
-// and resolve to the exact same canonical file (blocking ./curl or /tmp/curl).
+// and resolve strictly within TrustedSystemPathDirs to the exact same canonical file,
+// blocking ./curl, /tmp/curl, and caller PATH hijacking.
 func CheckAllowedBins(rawCmd, resolvedCmd string, usedPathSearch bool, allowedBins []string) error {
 	if len(allowedBins) == 0 {
 		return nil
@@ -277,19 +369,16 @@ func CheckAllowedBins(rawCmd, resolvedCmd string, usedPathSearch bool, allowedBi
 			continue
 		}
 
-		// Bare binary name requires PATH resolution on the target command too.
+		// Bare binary name requires PATH resolution on the target command and
+		// resolves the allowlist entry strictly from TrustedSystemPathDirs.
 		if !usedPathSearch {
 			continue
 		}
-		lp, err := exec.LookPath(allowed)
+		tp, err := LookPathInDirs(allowed, TrustedSystemPathDirs)
 		if err != nil {
 			continue
 		}
-		abs, err := filepath.Abs(lp)
-		if err != nil {
-			continue
-		}
-		eval, err := filepath.EvalSymlinks(abs)
+		eval, err := filepath.EvalSymlinks(tp)
 		if err == nil && eval == resolvedCmd {
 			return nil
 		}

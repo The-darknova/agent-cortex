@@ -78,18 +78,20 @@ func ParseHarnessJSONLine(line, defaultRole, defaultTool string, defaultExit *in
 		}
 		if err := json.Unmarshal(msgRaw, &msg); err == nil && len(msg.Content) > 0 {
 			text, toolName := extractMessageContent(msg.Content)
-			if strings.TrimSpace(text) != "" {
-				role := normalizeRole(msg.Role, defaultRole)
-				if toolName == "" {
-					toolName = defaultTool
-				}
-				return []store.ChunkInput{{
-					Role:     role,
-					Content:  text,
-					ToolName: toolName,
-					ExitCode: defaultExit,
-				}}, meta, true
+			if strings.TrimSpace(text) == "" {
+				// Recognized native message record without text (e.g. tool_use-only): skip cleanly instead of ingesting raw JSON.
+				return nil, meta, true
 			}
+			role := normalizeRole(msg.Role, defaultRole)
+			if toolName == "" {
+				toolName = defaultTool
+			}
+			return []store.ChunkInput{{
+				Role:     role,
+				Content:  text,
+				ToolName: toolName,
+				ExitCode: defaultExit,
+			}}, meta, true
 		}
 	}
 
@@ -146,15 +148,22 @@ func firstNonEmptyJSONString(m map[string]json.RawMessage, keys ...string) strin
 }
 
 func extractMessageContent(raw json.RawMessage) (text string, toolName string) {
+	return extractMessageContentDepth(raw, 0)
+}
+
+func extractMessageContentDepth(raw json.RawMessage, depth int) (text string, toolName string) {
+	if len(raw) == 0 || depth > 4 {
+		return "", ""
+	}
 	var asStr string
 	if err := json.Unmarshal(raw, &asStr); err == nil {
 		return strings.TrimSpace(asStr), ""
 	}
 	var blocks []struct {
-		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Name    string `json:"name"`
-		Content string `json:"content"`
+		Type    string          `json:"type"`
+		Text    string          `json:"text"`
+		Name    string          `json:"name"`
+		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &blocks); err != nil {
 		return "", ""
@@ -171,8 +180,11 @@ func extractMessageContent(raw json.RawMessage) (text string, toolName string) {
 				toolName = b.Name
 			}
 		case "tool_result":
-			if t := strings.TrimSpace(b.Content); t != "" {
-				parts = append(parts, t)
+			if nestedText, nestedTool := extractMessageContentDepth(b.Content, depth+1); nestedText != "" {
+				parts = append(parts, nestedText)
+				if toolName == "" && nestedTool != "" {
+					toolName = nestedTool
+				}
 			}
 		}
 	}

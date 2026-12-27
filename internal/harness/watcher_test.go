@@ -319,4 +319,75 @@ func TestParseNativeHarnessJSONPayloads(t *testing.T) {
 	if !ok || len(in) != 1 || meta.SessionID != "cdx-7" || in[0].Content != "tests green" {
 		t.Fatalf("Codex hook parse = (%+v, %+v, %v)", in, meta, ok)
 	}
+
+	// Claude Code array-typed tool_result content
+	trArr := `{"type":"user","sessionId":"cc-sess-2","message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"build ok"},{"type":"text","text":"0 errors"}]}]}}`
+	in, meta, ok = ParseHarnessJSONLine(trArr, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cc-sess-2" || in[0].Content != "build ok\n0 errors" {
+		t.Fatalf("Claude array tool_result parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Recognized Claude Code tool_use-only message skips cleanly instead of falling back to raw JSON.
+	tuOnly := `{"type":"assistant","sessionId":"cc-sess-3","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"cmd":"ls"}}]}}`
+	in, meta, ok = ParseHarnessJSONLine(tuOnly, "user", "", nil)
+	if !ok || len(in) != 0 || meta.SessionID != "cc-sess-3" {
+		t.Fatalf("tool_use-only message should return (nil, meta, true), got (%+v, %+v, %v)", in, meta, ok)
+	}
+	watchIn, watchMeta := parseWatchLines([]byte(tuOnly+"\n"), "user")
+	if len(watchIn) != 0 || watchMeta.SessionID != "cc-sess-3" {
+		t.Fatalf("parseWatchLines ingested tool_use-only record: (%+v, %+v)", watchIn, watchMeta)
+	}
+}
+
+func TestWatcherPersistsDiscoveredSessionIDAcrossDeltas(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	ss, err := store.OpenStaging(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	logFile := filepath.Join(tmp, "session.jsonl")
+	statePath := filepath.Join(tmp, "watcher-state.json")
+	line1 := `{"type":"assistant","sessionId":"persisted-cc-99","cwd":"/work/app","message":{"role":"assistant","content":[{"type":"text","text":"first delta line"}]}}` + "\n"
+	if err := os.WriteFile(logFile, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := WatchOptions{
+		Targets:   []WatchTarget{{Harness: "claude-code", Path: logFile}},
+		Once:      true,
+		StatePath: statePath,
+	}
+	if _, err := Watch(ctx, ss, opts); err != nil {
+		t.Fatalf("Watch cycle 1: %v", err)
+	}
+
+	// Second delta omits sessionId; it must stay on persisted-cc-99.
+	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second delta line"}]}}` + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if _, err := Watch(ctx, ss, opts); err != nil {
+		t.Fatalf("Watch cycle 2: %v", err)
+	}
+
+	hits1, err := ss.SearchLog(ctx, "first", "claude-code", 5)
+	if err != nil || len(hits1) != 1 {
+		t.Fatalf("SearchLog(first) = (%+v, %v)", hits1, err)
+	}
+	hits2, err := ss.SearchLog(ctx, "second", "claude-code", 5)
+	if err != nil || len(hits2) != 1 {
+		t.Fatalf("SearchLog(second) = (%+v, %v)", hits2, err)
+	}
+	if hits1[0].SessionID != "persisted-cc-99" || hits2[0].SessionID != "persisted-cc-99" {
+		t.Fatalf("expected both deltas under persisted-cc-99, got %q and %q", hits1[0].SessionID, hits2[0].SessionID)
+	}
 }

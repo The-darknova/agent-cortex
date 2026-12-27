@@ -7,7 +7,7 @@ PAYLOAD="$(cat)"
 [ -n "$PAYLOAD" ] || exit 0
 
 SESSION_ID="${GEMINI_SESSION_ID:-gemini-default}"
-WORKSPACE="${GEMINI_WORKSPACE:-$PWD}"
+WORKSPACE="${GEMINI_WORKSPACE:-}"
 
 if [ "${CORTEX_HOOK_DEBUG:-0}" = "1" ]; then
   printf '%s' "$PAYLOAD" | cortex ingest \

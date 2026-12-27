@@ -87,6 +87,10 @@ func MergeVaultFiles(vaultPath string, remoteCiphertext []byte, passFn Passphras
 		}
 	}()
 
+	if vaultPayloadsEqual(&localPayload, merged) {
+		return false, nil
+	}
+
 	mergedJSON, err := json.Marshal(merged)
 	if err != nil {
 		return false, fmt.Errorf("marshal merged vault: %w", err)
@@ -124,4 +128,34 @@ func MergeVaultPayloads(local, remote *vault.VaultPayload) *vault.VaultPayload {
 		}
 	}
 	return out
+}
+
+func vaultPayloadsEqual(a, b *vault.VaultPayload) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil || len(a.Entries) != len(b.Entries) {
+		return false
+	}
+	for k, ea := range a.Entries {
+		eb, ok := b.Entries[k]
+		if !ok {
+			return false
+		}
+		if ea.Value != eb.Value ||
+			ea.Scope != eb.Scope ||
+			ea.Description != eb.Description ||
+			ea.UpdatedAt != eb.UpdatedAt ||
+			ea.DeviceID != eb.DeviceID ||
+			ea.DeletedAt != eb.DeletedAt ||
+			len(ea.AllowedBins) != len(eb.AllowedBins) {
+			return false
+		}
+		for i := range ea.AllowedBins {
+			if ea.AllowedBins[i] != eb.AllowedBins[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
