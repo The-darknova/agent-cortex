@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/The-darknova/agent-cortex/internal/harness"
 	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/spf13/cobra"
 )
@@ -83,12 +84,21 @@ func newIngestCmd(app *App) *cobra.Command {
 				}
 			}
 
-			inputs, err := parseIngestInputs(raw, useStdin, roleFlag, toolFlag, exitCodePtr)
+			inputs, meta, err := parseIngestInputs(raw, useStdin, roleFlag, toolFlag, exitCodePtr)
 			if err != nil {
 				return WrapExitError(2, err)
 			}
 			if len(inputs) == 0 {
 				return NewExitError(2, "no ingestable content provided")
+			}
+
+			effectiveSession := sessionFlag
+			if meta.SessionID != "" && isDefaultHookSession(effectiveSession) {
+				effectiveSession = meta.SessionID
+			}
+			effectiveWorkspace := workspaceFlag
+			if effectiveWorkspace == "" && meta.Workspace != "" {
+				effectiveWorkspace = meta.Workspace
 			}
 
 			ss, err := app.OpenStaging()
@@ -97,7 +107,7 @@ func newIngestCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = ss.Close() }()
 
-			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), sessionFlag, harnessFlag, workspaceFlag, inputs, dedupeFlag)
+			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), effectiveSession, harnessFlag, effectiveWorkspace, inputs, dedupeFlag)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -108,7 +118,7 @@ func newIngestCmd(app *App) *cobra.Command {
 					ids = append(ids, c.ID)
 				}
 				return WriteJSON(app.Stdout, map[string]any{
-					"session_id": sessionFlag,
+					"session_id": effectiveSession,
 					"harness":    harnessFlag,
 					"ingested":   len(chunks),
 					"chunk_ids":  ids,
@@ -121,7 +131,7 @@ func newIngestCmd(app *App) *cobra.Command {
 				firstID = chunks[0].ID
 				lastID = chunks[len(chunks)-1].ID
 			}
-			_, err = fmt.Fprintf(app.Stdout, "ingested=%d session=%s first_id=%s last_id=%s\n", len(chunks), sessionFlag, firstID, lastID)
+			_, err = fmt.Fprintf(app.Stdout, "ingested=%d session=%s first_id=%s last_id=%s\n", len(chunks), effectiveSession, firstID, lastID)
 			return err
 		},
 	}
@@ -138,10 +148,19 @@ func newIngestCmd(app *App) *cobra.Command {
 	return cmd
 }
 
-func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string, defaultExit *int) ([]store.ChunkInput, error) {
+func isDefaultHookSession(s string) bool {
+	switch strings.TrimSpace(s) {
+	case "claude-default", "gemini-default", "codex-default", "shell-default":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string, defaultExit *int) ([]store.ChunkInput, harness.ParsedMeta, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, nil
+		return nil, harness.ParsedMeta{}, nil
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
@@ -155,25 +174,44 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan input: %w", err)
+		return nil, harness.ParsedMeta{}, fmt.Errorf("scan input: %w", err)
 	}
 	if len(lines) == 0 {
-		return nil, nil
+		return nil, harness.ParsedMeta{}, nil
 	}
 
-	// If --stdin is plain text or a raw JSON payload without a structured "content" field,
+	// Single-object native hook payload on stdin (Claude Code, Gemini CLI, Codex).
+	if isStdin && len(lines) == 1 {
+		if parsed, meta, ok := harness.ParseHarnessJSONLine(lines[0], defaultRole, defaultTool, defaultExit); ok {
+			return parsed, meta, nil
+		}
+	}
+
+	// If --stdin is plain text or an unrecognized JSON payload,
 	// ingest the whole stdin payload as a single chunk using the CLI flags.
-	if isStdin && !isStructuredTurnLine(lines[0]) {
+	if isStdin && !isStructuredTurnLine(lines[0], defaultRole, defaultTool, defaultExit) {
 		return []store.ChunkInput{{
 			Role:     defaultRole,
 			Content:  string(trimmed),
 			ToolName: defaultTool,
 			ExitCode: defaultExit,
-		}}, nil
+		}}, harness.ParsedMeta{}, nil
 	}
 
+	var firstMeta harness.ParsedMeta
 	inputs := make([]store.ChunkInput, 0, len(lines))
 	for i, line := range lines {
+		if parsed, meta, ok := harness.ParseHarnessJSONLine(line, defaultRole, defaultTool, defaultExit); ok {
+			if firstMeta.SessionID == "" && meta.SessionID != "" {
+				firstMeta.SessionID = meta.SessionID
+			}
+			if firstMeta.Workspace == "" && meta.Workspace != "" {
+				firstMeta.Workspace = meta.Workspace
+			}
+			inputs = append(inputs, parsed...)
+			continue
+		}
+
 		var obj ingestJSONLine
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			if isStdin && i == 0 {
@@ -182,12 +220,12 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 					Content:  string(trimmed),
 					ToolName: defaultTool,
 					ExitCode: defaultExit,
-				}}, nil
+				}}, firstMeta, nil
 			}
-			return nil, fmt.Errorf("invalid JSONL at line %d: %w", i+1, err)
+			return nil, firstMeta, fmt.Errorf("invalid JSONL at line %d: %w", i+1, err)
 		}
 
-		// A JSON object line lacking an explicit "content" field is treated as raw plain-text content.
+		// A JSON object line lacking a recognized payload field is treated as raw plain-text content.
 		if obj.Content == nil {
 			if isStdin && i == 0 {
 				return []store.ChunkInput{{
@@ -195,7 +233,7 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 					Content:  string(trimmed),
 					ToolName: defaultTool,
 					ExitCode: defaultExit,
-				}}, nil
+				}}, firstMeta, nil
 			}
 			inputs = append(inputs, store.ChunkInput{
 				Role:     defaultRole,
@@ -205,32 +243,8 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 			})
 			continue
 		}
-
-		turnIdx := 0
-		if obj.TurnIndex != nil {
-			turnIdx = *obj.TurnIndex
-		}
-		role := strings.TrimSpace(obj.Role)
-		if role == "" {
-			role = defaultRole
-		}
-		tool := strings.TrimSpace(obj.ToolName)
-		if tool == "" {
-			tool = defaultTool
-		}
-		ec := obj.ExitCode
-		if ec == nil {
-			ec = defaultExit
-		}
-		inputs = append(inputs, store.ChunkInput{
-			TurnIndex: turnIdx,
-			Role:      role,
-			Content:   *obj.Content,
-			ToolName:  tool,
-			ExitCode:  ec,
-		})
 	}
-	return inputs, nil
+	return inputs, firstMeta, nil
 }
 
 func isPipedStdin(r io.Reader) bool {
@@ -246,10 +260,10 @@ func isPipedStdin(r io.Reader) bool {
 	return mode&os.ModeNamedPipe != 0 || mode.IsRegular()
 }
 
-func isStructuredTurnLine(line string) bool {
+func isStructuredTurnLine(line, defaultRole, defaultTool string, defaultExit *int) bool {
 	if !strings.HasPrefix(line, "{") {
 		return false
 	}
-	var obj ingestJSONLine
-	return json.Unmarshal([]byte(line), &obj) == nil && obj.Content != nil
+	_, _, ok := harness.ParseHarnessJSONLine(line, defaultRole, defaultTool, defaultExit)
+	return ok
 }

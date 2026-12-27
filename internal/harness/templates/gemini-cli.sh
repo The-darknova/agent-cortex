@@ -7,11 +7,20 @@ PAYLOAD="$(cat)"
 [ -n "$PAYLOAD" ] || exit 0
 
 SESSION_ID="${GEMINI_SESSION_ID:-gemini-default}"
-WORKSPACE="${GEMINI_WORKSPACE:-$PWD}"
+WORKSPACE="${GEMINI_WORKSPACE:-}"
 
-printf '%s' "$PAYLOAD" | cortex ingest \
-  --harness gemini-cli \
-  --session "$SESSION_ID" \
-  --workspace "$WORKSPACE" \
-  --role assistant \
-  --stdin >/dev/null 2>&1 || true
+if [ "${CORTEX_HOOK_DEBUG:-0}" = "1" ]; then
+  printf '%s' "$PAYLOAD" | cortex ingest \
+    --harness gemini-cli \
+    --session "$SESSION_ID" \
+    --workspace "$WORKSPACE" \
+    --role assistant \
+    --stdin
+else
+  printf '%s' "$PAYLOAD" | cortex ingest \
+    --harness gemini-cli \
+    --session "$SESSION_ID" \
+    --workspace "$WORKSPACE" \
+    --role assistant \
+    --stdin >/dev/null 2>&1 || true
+fi

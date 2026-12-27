@@ -73,12 +73,12 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Depth 3 subdir should be ignored (walk max depth 2).
+	// Depth 3 subdir should now be discovered (walk max depth 6).
 	deep := filepath.Join(watchDir, "a", "b", "c")
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(deep, "too-deep.log"), []byte("too deep line\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(deep, "nested.log"), []byte("nested depth 3 line\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,11 +95,31 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Watch once failed: %v", err)
 	}
-	if sum.FilesScanned != 2 || sum.ChunksIngested != 3 {
-		t.Fatalf("got summary %+v, want files=2 ingested=3", sum)
+	// Partial line in agent.log must NOT be consumed in --once mode without FlushEOF.
+	if sum.FilesScanned != 3 || sum.ChunksIngested != 3 {
+		t.Fatalf("got summary %+v, want files=3 ingested=3", sum)
 	}
 
-	// Verify cursor persistence: second run ingests 0 duplicates.
+	// Completing the partial line with a newline ingests it intact.
+	lf, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lf.WriteString(" finished\n"); err != nil {
+		_ = lf.Close()
+		t.Fatal(err)
+	}
+	_ = lf.Close()
+
+	sumDone, err := Watch(ctx, ss, opts)
+	if err != nil {
+		t.Fatalf("Watch once after newline failed: %v", err)
+	}
+	if sumDone.ChunksIngested != 1 {
+		t.Fatalf("expected 1 completed line ingested, got %+v", sumDone)
+	}
+
+	// Verify cursor persistence: next run ingests 0 duplicates.
 	sum2, err := Watch(ctx, ss, opts)
 	if err != nil {
 		t.Fatalf("second Watch once failed: %v", err)
@@ -131,8 +151,8 @@ func TestWatchOnceJSONLAndPlainTextAndIgnoredFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 4 {
-		t.Fatalf("total staging chunks = %d, want 4", total)
+	if total != 5 {
+		t.Fatalf("total staging chunks = %d, want 5", total)
 	}
 
 	// State file must be mode 0600.
@@ -275,5 +295,99 @@ finished:
 	hits, err := ss.SearchLog(context.Background(), "half-written", "codex", 5)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("SearchLog(half-written) = (%v, %v), want 1 hit", hits, err)
+	}
+}
+
+func TestParseNativeHarnessJSONPayloads(t *testing.T) {
+	// Claude Code transcript JSONL
+	cc := `{"type":"assistant","sessionId":"cc-sess-1","cwd":"/work/repo","message":{"role":"assistant","content":[{"type":"text","text":"Checked service status"}]}}`
+	in, meta, ok := ParseHarnessJSONLine(cc, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cc-sess-1" || meta.Workspace != "/work/repo" || in[0].Content != "Checked service status" || in[0].Role != "assistant" {
+		t.Fatalf("Claude transcript parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Gemini CLI hook payload
+	gem := `{"session_id":"gem-42","prompt":"check logs","prompt_response":"all clear"}`
+	in, meta, ok = ParseHarnessJSONLine(gem, "user", "", nil)
+	if !ok || len(in) != 2 || meta.SessionID != "gem-42" || in[0].Role != "user" || in[1].Content != "all clear" {
+		t.Fatalf("Gemini hook parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Codex hook payload
+	cdx := `{"type":"agent-turn-complete","thread-id":"cdx-7","cwd":"/repo","last-assistant-message":"tests green"}`
+	in, meta, ok = ParseHarnessJSONLine(cdx, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cdx-7" || in[0].Content != "tests green" {
+		t.Fatalf("Codex hook parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Claude Code array-typed tool_result content
+	trArr := `{"type":"user","sessionId":"cc-sess-2","message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"build ok"},{"type":"text","text":"0 errors"}]}]}}`
+	in, meta, ok = ParseHarnessJSONLine(trArr, "user", "", nil)
+	if !ok || len(in) != 1 || meta.SessionID != "cc-sess-2" || in[0].Content != "build ok\n0 errors" {
+		t.Fatalf("Claude array tool_result parse = (%+v, %+v, %v)", in, meta, ok)
+	}
+
+	// Recognized Claude Code tool_use-only message skips cleanly instead of falling back to raw JSON.
+	tuOnly := `{"type":"assistant","sessionId":"cc-sess-3","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"cmd":"ls"}}]}}`
+	in, meta, ok = ParseHarnessJSONLine(tuOnly, "user", "", nil)
+	if !ok || len(in) != 0 || meta.SessionID != "cc-sess-3" {
+		t.Fatalf("tool_use-only message should return (nil, meta, true), got (%+v, %+v, %v)", in, meta, ok)
+	}
+	watchIn, watchMeta := parseWatchLines([]byte(tuOnly+"\n"), "user")
+	if len(watchIn) != 0 || watchMeta.SessionID != "cc-sess-3" {
+		t.Fatalf("parseWatchLines ingested tool_use-only record: (%+v, %+v)", watchIn, watchMeta)
+	}
+}
+
+func TestWatcherPersistsDiscoveredSessionIDAcrossDeltas(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	ss, err := store.OpenStaging(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	logFile := filepath.Join(tmp, "session.jsonl")
+	statePath := filepath.Join(tmp, "watcher-state.json")
+	line1 := `{"type":"assistant","sessionId":"persisted-cc-99","cwd":"/work/app","message":{"role":"assistant","content":[{"type":"text","text":"first delta line"}]}}` + "\n"
+	if err := os.WriteFile(logFile, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := WatchOptions{
+		Targets:   []WatchTarget{{Harness: "claude-code", Path: logFile}},
+		Once:      true,
+		StatePath: statePath,
+	}
+	if _, err := Watch(ctx, ss, opts); err != nil {
+		t.Fatalf("Watch cycle 1: %v", err)
+	}
+
+	// Second delta omits sessionId; it must stay on persisted-cc-99.
+	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second delta line"}]}}` + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if _, err := Watch(ctx, ss, opts); err != nil {
+		t.Fatalf("Watch cycle 2: %v", err)
+	}
+
+	hits1, err := ss.SearchLog(ctx, "first", "claude-code", 5)
+	if err != nil || len(hits1) != 1 {
+		t.Fatalf("SearchLog(first) = (%+v, %v)", hits1, err)
+	}
+	hits2, err := ss.SearchLog(ctx, "second", "claude-code", 5)
+	if err != nil || len(hits2) != 1 {
+		t.Fatalf("SearchLog(second) = (%+v, %v)", hits2, err)
+	}
+	if hits1[0].SessionID != "persisted-cc-99" || hits2[0].SessionID != "persisted-cc-99" {
+		t.Fatalf("expected both deltas under persisted-cc-99, got %q and %q", hits1[0].SessionID, hits2[0].SessionID)
 	}
 }
