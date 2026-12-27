@@ -31,8 +31,9 @@ func newIngestCmd(app *App) *cobra.Command {
 		toolFlag      string
 		exitCodeFlag  int
 		stdinFlag     bool
-		fileFlag      string
-		dedupeFlag    bool
+		fileFlag            string
+		dedupeFlag          bool
+		allowDuplicatesFlag bool
 	)
 
 	cmd := &cobra.Command{
@@ -101,13 +102,21 @@ func newIngestCmd(app *App) *cobra.Command {
 				effectiveWorkspace = meta.Workspace
 			}
 
+			if cmd.Flags().Changed("dedupe") && dedupeFlag && allowDuplicatesFlag {
+				return NewExitError(2, "--dedupe and --allow-duplicates are mutually exclusive")
+			}
+			dedupe := !allowDuplicatesFlag
+			if cmd.Flags().Changed("dedupe") && !dedupeFlag {
+				dedupe = false
+			}
+
 			ss, err := app.OpenStaging()
 			if err != nil {
 				return err
 			}
 			defer func() { _ = ss.Close() }()
 
-			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), effectiveSession, harnessFlag, effectiveWorkspace, inputs, dedupeFlag)
+			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), effectiveSession, harnessFlag, effectiveWorkspace, inputs, dedupe)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -144,7 +153,8 @@ func newIngestCmd(app *App) *cobra.Command {
 	cmd.Flags().IntVar(&exitCodeFlag, "exit-code", 0, "Command exit code (omit for NULL)")
 	cmd.Flags().BoolVar(&stdinFlag, "stdin", false, "Read JSONL or plain text from stdin")
 	cmd.Flags().StringVar(&fileFlag, "file", "", "Read JSONL from file path")
-	cmd.Flags().BoolVar(&dedupeFlag, "dedupe", false, "Skip chunks whose (session_id, content_hash) already exists")
+	cmd.Flags().BoolVar(&dedupeFlag, "dedupe", true, "Skip chunks whose (session_id, content_hash) already exists (default true)")
+	cmd.Flags().BoolVar(&allowDuplicatesFlag, "allow-duplicates", false, "Append chunks even if (session_id, content_hash) already exists")
 	return cmd
 }
 

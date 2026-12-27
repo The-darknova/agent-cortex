@@ -173,7 +173,7 @@ auto_sync_on_digest = false
 				t.Fatal(err)
 			}
 
-			if res := h.run("", "ingest", "--harness", "claude-code", "--session", "s-gem", "--file", jsonlPath); res.Code != 0 {
+			if res := h.run("", "ingest", "--harness", "claude-code", "--session", "s-gem", "--allow-duplicates", "--file", jsonlPath); res.Code != 0 {
 				t.Fatalf("ingest failed: %s", res.Stderr)
 			}
 

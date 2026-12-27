@@ -886,8 +886,14 @@ LIMIT 1`, q).Scan(&ruleID)
 }
 
 // Recall searches active entities and rules using exact canonical_name/alias boost (score=1000)
-// combined with sanitized FTS5 BM25 matching.
+// combined with sanitized FTS5 BM25 matching (AND-first with OR fallback).
 func (s *CortexStore) Recall(ctx context.Context, query, recordType string, limit int) ([]RecallResult, error) {
+	return s.RecallWithMatch(ctx, query, recordType, limit, "auto")
+}
+
+// RecallWithMatch searches active entities and rules using the specified match mode:
+// "auto" (AND-first with OR fallback), "all" (strict AND), or "any" (OR).
+func (s *CortexStore) RecallWithMatch(ctx context.Context, query, recordType string, limit int, matchMode string) ([]RecallResult, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -897,6 +903,10 @@ func (s *CortexStore) Recall(ctx context.Context, query, recordType string, limi
 	}
 	if rt != "all" && rt != "entity" && rt != "rule" {
 		return nil, fmt.Errorf("invalid recall type %q", rt)
+	}
+	mode, err := ValidateMatchMode(matchMode)
+	if err != nil {
+		return nil, err
 	}
 
 	type key struct {
@@ -952,54 +962,55 @@ WHERE e.deleted_at IS NULL
 		_ = rows.Close()
 	}
 
-	_, quotedTokens := SanitizeFTSTokens(query)
+	_, quotedTokens := FilterFTSQueryTokens(query)
 	if len(quotedTokens) > 0 {
-		matchExpr := strings.Join(quotedTokens, " OR ")
-
-		if rt == "all" || rt == "entity" {
-			rows, err := s.db.QueryContext(ctx, `
+		runFTS := func(matchExpr string) (int, error) {
+			hits := 0
+			if rt == "all" || rt == "entity" {
+				rows, err := s.db.QueryContext(ctx, `
 SELECT e.id, e.canonical_name, e.type, e.summary, e.attributes, e.source, (-bm25(cortex_fts)) AS score
 FROM cortex_fts
 JOIN entities e ON e.id = cortex_fts.record_id
 WHERE cortex_fts MATCH ?
   AND cortex_fts.record_type = 'entity'
   AND e.deleted_at IS NULL`, matchExpr)
-			if err != nil {
-				return nil, fmt.Errorf("fts entity recall: %w", err)
-			}
-			for rows.Next() {
-				var (
-					id, name, typ, sum, attrRaw, src string
-					score                            float64
-				)
-				if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src, &score); err != nil {
+				if err != nil {
+					return 0, fmt.Errorf("fts entity recall: %w", err)
+				}
+				for rows.Next() {
+					var (
+						id, name, typ, sum, attrRaw, src string
+						score                            float64
+					)
+					if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src, &score); err != nil {
+						_ = rows.Close()
+						return 0, err
+					}
+					attrs := map[string]string{}
+					if attrRaw != "" {
+						_ = json.Unmarshal([]byte(attrRaw), &attrs)
+					}
+					put(RecallResult{
+						RecordType: "entity",
+						RecordID:   id,
+						Title:      name,
+						Subtitle:   typ,
+						Snippet:    sum,
+						Score:      score,
+						Source:     src,
+						Attributes: attrs,
+					})
+					hits++
+				}
+				if err := rows.Err(); err != nil {
 					_ = rows.Close()
-					return nil, err
+					return 0, err
 				}
-				attrs := map[string]string{}
-				if attrRaw != "" {
-					_ = json.Unmarshal([]byte(attrRaw), &attrs)
-				}
-				put(RecallResult{
-					RecordType: "entity",
-					RecordID:   id,
-					Title:      name,
-					Subtitle:   typ,
-					Snippet:    sum,
-					Score:      score,
-					Source:     src,
-					Attributes: attrs,
-				})
-			}
-			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return nil, err
 			}
-			_ = rows.Close()
-		}
 
-		if rt == "all" || rt == "rule" {
-			rows, err := s.db.QueryContext(ctx, `
+			if rt == "all" || rt == "rule" {
+				rows, err := s.db.QueryContext(ctx, `
 SELECT r.id, r.title, r.category || '/' || r.scope, r.content, r.source, (-bm25(cortex_fts)) AS score
 FROM cortex_fts
 JOIN rules r ON r.id = cortex_fts.record_id
@@ -1008,33 +1019,57 @@ WHERE cortex_fts MATCH ?
   AND r.deleted_at IS NULL
   AND r.status = 'active'
   AND r.category NOT IN ('entity_review', 'refinement_review')`, matchExpr)
-			if err != nil {
-				return nil, fmt.Errorf("fts rule recall: %w", err)
-			}
-			for rows.Next() {
-				var (
-					id, title, sub, content, src string
-					score                        float64
-				)
-				if err := rows.Scan(&id, &title, &sub, &content, &src, &score); err != nil {
-					_ = rows.Close()
-					return nil, err
+				if err != nil {
+					return 0, fmt.Errorf("fts rule recall: %w", err)
 				}
-				put(RecallResult{
-					RecordType: "rule",
-					RecordID:   id,
-					Title:      title,
-					Subtitle:   sub,
-					Snippet:    content,
-					Score:      score,
-					Source:     src,
-				})
-			}
-			if err := rows.Err(); err != nil {
+				for rows.Next() {
+					var (
+						id, title, sub, content, src string
+						score                        float64
+					)
+					if err := rows.Scan(&id, &title, &sub, &content, &src, &score); err != nil {
+						_ = rows.Close()
+						return 0, err
+					}
+					put(RecallResult{
+						RecordType: "rule",
+						RecordID:   id,
+						Title:      title,
+						Subtitle:   sub,
+						Snippet:    content,
+						Score:      score,
+						Source:     src,
+					})
+					hits++
+				}
+				if err := rows.Err(); err != nil {
+					_ = rows.Close()
+					return 0, err
+				}
 				_ = rows.Close()
+			}
+			return hits, nil
+		}
+
+		switch mode {
+		case "all":
+			if _, err := runFTS(strings.Join(quotedTokens, " AND ")); err != nil {
 				return nil, err
 			}
-			_ = rows.Close()
+		case "any":
+			if _, err := runFTS(strings.Join(quotedTokens, " OR ")); err != nil {
+				return nil, err
+			}
+		default: // "auto": AND-first with OR fallback when 0 FTS hits match all tokens.
+			hits, err := runFTS(strings.Join(quotedTokens, " AND "))
+			if err != nil {
+				return nil, err
+			}
+			if hits == 0 && len(quotedTokens) > 1 {
+				if _, err := runFTS(strings.Join(quotedTokens, " OR ")); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
