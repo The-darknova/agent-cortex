@@ -11,10 +11,11 @@ import (
 
 func newRememberCmd(app *App) *cobra.Command {
 	var (
-		typeFlag  string
-		nameFlag  string
-		scopeFlag string
-		attrFlags []string
+		typeFlag       string
+		nameFlag       string
+		scopeFlag      string
+		attrFlags      []string
+		allowDuplicate bool
 	)
 
 	cmd := &cobra.Command{
@@ -30,6 +31,12 @@ func newRememberCmd(app *App) *cobra.Command {
 			case "entity", "preference", "constraint", "playbook":
 			default:
 				return NewExitError(2, fmt.Sprintf("invalid --type %q (expected entity|preference|constraint|playbook)", typeFlag))
+			}
+			if typeFlag == "entity" && cmd.Flags().Changed("scope") {
+				return NewExitError(2, "--scope applies only to rule types (preference|constraint|playbook), not --type entity")
+			}
+			if typeFlag != "entity" && cmd.Flags().Changed("attr") {
+				return NewExitError(2, "--attr applies only to --type entity")
 			}
 
 			attrs, err := parseAttrs(attrFlags)
@@ -69,12 +76,13 @@ func newRememberCmd(app *App) *cobra.Command {
 			}
 
 			rule, err := cs.AddRule(cmd.Context(), store.AddRuleInput{
-				Category: typeFlag,
-				Title:    strings.TrimSpace(nameFlag),
-				Content:  stmt,
-				Scope:    scopeFlag,
-				Source:   "user_direct",
-				Status:   "active",
+				Category:       typeFlag,
+				Title:          strings.TrimSpace(nameFlag),
+				Content:        stmt,
+				Scope:          scopeFlag,
+				Source:         "user_direct",
+				Status:         "active",
+				AllowDuplicate: allowDuplicate,
 			})
 			if err != nil {
 				return WrapExitError(1, err)
@@ -94,6 +102,7 @@ func newRememberCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&nameFlag, "name", "", "Optional entity canonical name or rule title")
 	cmd.Flags().StringVar(&scopeFlag, "scope", "global", "Rule scope")
 	cmd.Flags().StringArrayVar(&attrFlags, "attr", nil, "Entity attribute in k=v form")
+	cmd.Flags().BoolVar(&allowDuplicate, "allow-duplicate", false, "Insert rule even if an identical active rule exists")
 	return cmd
 }
 

@@ -97,44 +97,90 @@ func (b *SystemdBackend) Install(ctx context.Context, schedule, execPath, config
 	if err := config.ValidateCron(schedule); err != nil {
 		return fmt.Errorf("invalid schedule %q: %w", schedule, err)
 	}
-	onCal := CronToOnCalendar(schedule)
+	onCalLines, err := CronToOnCalendarLines(schedule)
+	if err != nil {
+		return fmt.Errorf("invalid systemd schedule %q: %w", schedule, err)
+	}
+	if _, isExec := b.Runner.(ExecCmdRunner); isExec {
+		if _, lookErr := exec.LookPath("systemd-analyze"); lookErr == nil {
+			for _, spec := range onCalLines {
+				if _, stderr, err := b.Runner.Run(ctx, "", "systemd-analyze", "calendar", spec); err != nil {
+					return fmt.Errorf("invalid systemd OnCalendar %q: %s", spec, strings.TrimSpace(stderr))
+				}
+			}
+		}
+	}
 
 	dir := b.unitDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create systemd user dir: %w", err)
 	}
 
+	var timerLines strings.Builder
+	for _, spec := range onCalLines {
+		fmt.Fprintf(&timerLines, "OnCalendar=%s\n", spec)
+	}
+
+	envFile := filepath.Join(filepath.Dir(configPath), "env")
 	serviceBody := fmt.Sprintf(`[Unit]
 Description=agent-cortex consolidation digest
 
 [Service]
 Type=oneshot
+# Optional environment file for CORTEX_LLM_KEY, CORTEX_S3_*, CORTEX_TURSO_TOKEN, or CORTEX_PASSPHRASE.
+EnvironmentFile=-%s
 ExecStart=%q --config %q digest --now
-`, execPath, configPath)
+`, envFile, execPath, configPath)
 
 	timerBody := fmt.Sprintf(`[Unit]
 Description=Periodic agent-cortex consolidation digest
 
 [Timer]
-OnCalendar=%s
-Persistent=true
+%sPersistent=true
 
 [Install]
 WantedBy=timers.target
-`, onCal)
+`, timerLines.String())
 
-	if err := os.WriteFile(filepath.Join(dir, "cortex-digest.service"), []byte(serviceBody), 0o600); err != nil {
+	servicePath := filepath.Join(dir, "cortex-digest.service")
+	timerPath := filepath.Join(dir, "cortex-digest.timer")
+
+	prevService, prevServiceErr := os.ReadFile(servicePath)
+	prevTimer, prevTimerErr := os.ReadFile(timerPath)
+	daemonReloaded := false
+	rollback := func() {
+		if prevServiceErr == nil {
+			_ = os.WriteFile(servicePath, prevService, 0o600)
+		} else if errors.Is(prevServiceErr, os.ErrNotExist) {
+			_ = os.Remove(servicePath)
+		}
+		if prevTimerErr == nil {
+			_ = os.WriteFile(timerPath, prevTimer, 0o600)
+		} else if errors.Is(prevTimerErr, os.ErrNotExist) {
+			_ = os.Remove(timerPath)
+		}
+		if daemonReloaded {
+			_, _, _ = b.Runner.Run(ctx, "", "systemctl", "--user", "daemon-reload")
+		}
+	}
+
+	if err := os.WriteFile(servicePath, []byte(serviceBody), 0o600); err != nil {
+		rollback()
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "cortex-digest.timer"), []byte(timerBody), 0o600); err != nil {
+	if err := os.WriteFile(timerPath, []byte(timerBody), 0o600); err != nil {
+		rollback()
 		return err
 	}
 
 	if _, stderr, err := b.Runner.Run(ctx, "", "systemctl", "--user", "daemon-reload"); err != nil {
-		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(stderr))
+		rollback()
+		return formatCmdErr("systemctl daemon-reload", err, stderr)
 	}
+	daemonReloaded = true
 	if _, stderr, err := b.Runner.Run(ctx, "", "systemctl", "--user", "enable", "--now", "cortex-digest.timer"); err != nil {
-		return fmt.Errorf("systemctl enable timer: %v (%s)", err, strings.TrimSpace(stderr))
+		rollback()
+		return formatCmdErr("systemctl enable timer", err, stderr)
 	}
 	return nil
 }
@@ -191,7 +237,7 @@ func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPat
 	}
 	existing, stderr, err := b.Runner.Run(ctx, "", "crontab", "-l")
 	if err != nil && !isEmptyCrontabErr(stderr, err) {
-		return fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("crontab -l", err, stderr)
 	}
 
 	var kept []string
@@ -208,7 +254,7 @@ func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPat
 
 	newTab := strings.Join(kept, "\n") + "\n"
 	if _, stderr, err := b.Runner.Run(ctx, newTab, "crontab", "-"); err != nil {
-		return fmt.Errorf("install crontab: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("install crontab", err, stderr)
 	}
 	return nil
 }
@@ -219,7 +265,7 @@ func (b *CronBackend) Uninstall(ctx context.Context) error {
 		if isEmptyCrontabErr(stderr, err) {
 			return nil
 		}
-		return fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("crontab -l", err, stderr)
 	}
 	var kept []string
 	for _, line := range strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n") {
@@ -235,7 +281,7 @@ func (b *CronBackend) Uninstall(ctx context.Context) error {
 		newTab = strings.Join(kept, "\n") + "\n"
 	}
 	if _, stderr, err := b.Runner.Run(ctx, newTab, "crontab", "-"); err != nil {
-		return fmt.Errorf("update crontab: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("update crontab", err, stderr)
 	}
 	return nil
 }
@@ -246,7 +292,7 @@ func (b *CronBackend) Status(ctx context.Context) (*ScheduleStatus, error) {
 		if isEmptyCrontabErr(stderr, err) {
 			return &ScheduleStatus{Backend: "cron", Installed: false, Active: false}, nil
 		}
-		return nil, fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return nil, formatCmdErr("crontab -l", err, stderr)
 	}
 	for _, line := range strings.Split(existing, "\n") {
 		if strings.Contains(line, cronTag) {
@@ -272,35 +318,218 @@ func isEmptyCrontabErr(stderr string, err error) bool {
 	return strings.Contains(s, "no crontab")
 }
 
-// CronToOnCalendar converts a 5-field cron string into a systemd OnCalendar specification.
+func formatCmdErr(op string, err error, stderr string) error {
+	trimmed := strings.TrimSpace(stderr)
+	if errors.Is(err, exec.ErrNotFound) && strings.Contains(op, "crontab") {
+		return fmt.Errorf("%s: crontab binary not found in PATH (install cron/cronie or configure pipeline.scheduler_backend = \"systemd\")", op)
+	}
+	if trimmed != "" {
+		return fmt.Errorf("%s: %v (%s)", op, err, trimmed)
+	}
+	return fmt.Errorf("%s: %v", op, err)
+}
+
+// CronToOnCalendar converts a 5-field cron string into its primary systemd OnCalendar specification.
+// For cron expressions restricting both DOM and DOW (Vixie OR semantics), use CronToOnCalendarLines.
 func CronToOnCalendar(expr string) string {
-	f := strings.Fields(strings.TrimSpace(expr))
-	if len(f) != 5 {
+	lines, err := CronToOnCalendarLines(expr)
+	if err != nil || len(lines) == 0 {
 		return "*-*-* *:00:00"
 	}
+	return lines[0]
+}
+
+var systemdWeekdays = [8]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+
+// CronToOnCalendarLines converts a 5-field cron string into one or more valid systemd
+// OnCalendar specifications, preserving Vixie cron OR semantics when both DOM and DOW are set.
+func CronToOnCalendarLines(expr string) ([]string, error) {
+	if err := config.ValidateCron(expr); err != nil {
+		return nil, err
+	}
+	f := strings.Fields(strings.TrimSpace(expr))
 	minF, hourF, domF, monF, dowF := f[0], f[1], f[2], f[3], f[4]
-	conv := func(field, zeroPad string) string {
-		if field == "*" {
-			return "*"
-		}
-		if strings.HasPrefix(field, "*/") {
-			step := strings.TrimPrefix(field, "*/")
-			return zeroPad + "/" + step
-		}
-		if n, err := strconv.Atoi(field); err == nil {
-			return fmt.Sprintf("%02d", n)
-		}
-		return field
+
+	monSpec, err := convertCronNumericField(monF, 1, 12)
+	if err != nil {
+		return nil, fmt.Errorf("month: %w", err)
 	}
-	dowPrefix := ""
+	domSpec, err := convertCronNumericField(domF, 1, 31)
+	if err != nil {
+		return nil, fmt.Errorf("day-of-month: %w", err)
+	}
+	hourSpec, err := convertCronNumericField(hourF, 0, 23)
+	if err != nil {
+		return nil, fmt.Errorf("hour: %w", err)
+	}
+	minSpec, err := convertCronNumericField(minF, 0, 59)
+	if err != nil {
+		return nil, fmt.Errorf("minute: %w", err)
+	}
+	dowSpec, err := convertCronDOWField(dowF)
+	if err != nil {
+		return nil, fmt.Errorf("day-of-week: %w", err)
+	}
+
+	timeSpec := fmt.Sprintf("%s:%s:00", hourSpec, minSpec)
+	if domF != "*" && dowF != "*" {
+		return []string{
+			fmt.Sprintf("*-%s-%s %s", monSpec, domSpec, timeSpec),
+			fmt.Sprintf("%s *-%s-* %s", dowSpec, monSpec, timeSpec),
+		}, nil
+	}
 	if dowF != "*" {
-		dowPrefix = dowF + " "
+		return []string{fmt.Sprintf("%s *-%s-%s %s", dowSpec, monSpec, domSpec, timeSpec)}, nil
 	}
-	return fmt.Sprintf("%s*-%s-%s %s:%s:00",
-		dowPrefix,
-		conv(monF, "01"),
-		conv(domF, "01"),
-		conv(hourF, "00"),
-		conv(minF, "00"),
-	)
+	return []string{fmt.Sprintf("*-%s-%s %s", monSpec, domSpec, timeSpec)}, nil
+}
+
+func convertCronNumericField(field string, minVal, maxVal int) (string, error) {
+	if field == "*" {
+		return "*", nil
+	}
+	parts := strings.Split(field, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.HasPrefix(part, "*/") {
+			stepStr := strings.TrimPrefix(part, "*/")
+			step, err := strconv.Atoi(stepStr)
+			if err != nil || step < 1 {
+				return "", fmt.Errorf("invalid step %q", part)
+			}
+			out = append(out, fmt.Sprintf("%02d/%d", minVal, step))
+			continue
+		}
+		if strings.Contains(part, "/") {
+			halves := strings.SplitN(part, "/", 2)
+			step, err := strconv.Atoi(halves[1])
+			if err != nil || step < 1 {
+				return "", fmt.Errorf("invalid step %q", part)
+			}
+			var start, end int
+			if halves[0] == "*" {
+				start, end = minVal, maxVal
+			} else if strings.Contains(halves[0], "-") {
+				start, end, err = parseNumericRange(halves[0], minVal, maxVal)
+				if err != nil {
+					return "", err
+				}
+			} else {
+				start, err = strconv.Atoi(halves[0])
+				if err != nil || start < minVal || start > maxVal {
+					return "", fmt.Errorf("invalid step start %q", part)
+				}
+				end = maxVal
+			}
+			for v := start; v <= end; v += step {
+				out = append(out, fmt.Sprintf("%02d", v))
+			}
+			continue
+		}
+		if strings.Contains(part, "-") {
+			start, end, err := parseNumericRange(part, minVal, maxVal)
+			if err != nil {
+				return "", err
+			}
+			out = append(out, fmt.Sprintf("%02d..%02d", start, end))
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < minVal || n > maxVal {
+			return "", fmt.Errorf("invalid value %q", part)
+		}
+		out = append(out, fmt.Sprintf("%02d", n))
+	}
+	return strings.Join(out, ","), nil
+}
+
+func convertCronDOWField(field string) (string, error) {
+	if field == "*" {
+		return "*", nil
+	}
+	parts := strings.Split(field, ",")
+	var out []string
+	seen := make(map[string]struct{})
+	addName := func(name string) {
+		if _, dup := seen[name]; !dup {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	for _, part := range parts {
+		if strings.Contains(part, "/") {
+			halves := strings.SplitN(part, "/", 2)
+			step, err := strconv.Atoi(halves[1])
+			if err != nil || step < 1 {
+				return "", fmt.Errorf("invalid step %q", part)
+			}
+			start, end := 0, 6
+			if halves[0] != "*" {
+				if strings.Contains(halves[0], "-") {
+					start, end, err = parseNumericRange(halves[0], 0, 7)
+					if err != nil {
+						return "", err
+					}
+				} else {
+					start, err = strconv.Atoi(halves[0])
+					if err != nil || start < 0 || start > 7 {
+						return "", fmt.Errorf("invalid weekday step start %q", part)
+					}
+					if start == 0 {
+						end = 6
+					} else {
+						end = 7
+					}
+				}
+			}
+			for v := start; v <= end; v += step {
+				addName(systemdWeekdays[v])
+			}
+			continue
+		}
+		if strings.Contains(part, "-") {
+			start, end, err := parseNumericRange(part, 0, 7)
+			if err != nil {
+				return "", err
+			}
+			// systemd orders weekdays Mon..Sun and rejects Sun..* ranges.
+			if (start == 0 && end >= 6) || (start == 1 && end == 7) {
+				return "Mon..Sun", nil
+			}
+			if start == end {
+				addName(systemdWeekdays[start])
+				continue
+			}
+			if start == 0 {
+				addName("Sun")
+				if end == 1 {
+					addName("Mon")
+				} else {
+					addName("Mon.." + systemdWeekdays[end])
+				}
+				continue
+			}
+			addName(systemdWeekdays[start] + ".." + systemdWeekdays[end])
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 || n > 7 {
+			return "", fmt.Errorf("invalid weekday %q", part)
+		}
+		addName(systemdWeekdays[n])
+	}
+	return strings.Join(out, ","), nil
+}
+
+func parseNumericRange(expr string, minVal, maxVal int) (int, int, error) {
+	bounds := strings.SplitN(expr, "-", 2)
+	if len(bounds) != 2 {
+		return 0, 0, fmt.Errorf("invalid range %q", expr)
+	}
+	start, err1 := strconv.Atoi(bounds[0])
+	end, err2 := strconv.Atoi(bounds[1])
+	if err1 != nil || err2 != nil || start < minVal || end > maxVal || start > end {
+		return 0, 0, fmt.Errorf("invalid range %q", expr)
+	}
+	return start, end, nil
 }

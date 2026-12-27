@@ -31,6 +31,7 @@ func newIngestCmd(app *App) *cobra.Command {
 		exitCodeFlag  int
 		stdinFlag     bool
 		fileFlag      string
+		dedupeFlag    bool
 	)
 
 	cmd := &cobra.Command{
@@ -44,8 +45,17 @@ func newIngestCmd(app *App) *cobra.Command {
 			if strings.TrimSpace(sessionFlag) == "" {
 				return NewExitError(2, "--session is required")
 			}
-			if stdinFlag == (strings.TrimSpace(fileFlag) != "") {
+			hasFile := strings.TrimSpace(fileFlag) != ""
+			if stdinFlag && hasFile {
 				return NewExitError(2, "exactly one of --stdin or --file must be specified")
+			}
+			useStdin := stdinFlag
+			if !stdinFlag && !hasFile {
+				if isPipedStdin(app.Stdin) {
+					useStdin = true
+				} else {
+					return NewExitError(2, "exactly one of --stdin or --file must be specified")
+				}
 			}
 			switch roleFlag {
 			case "user", "assistant", "tool":
@@ -61,7 +71,7 @@ func newIngestCmd(app *App) *cobra.Command {
 
 			var raw []byte
 			var err error
-			if stdinFlag {
+			if useStdin {
 				raw, err = io.ReadAll(app.Stdin)
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
@@ -73,7 +83,7 @@ func newIngestCmd(app *App) *cobra.Command {
 				}
 			}
 
-			inputs, err := parseIngestInputs(raw, stdinFlag, roleFlag, toolFlag, exitCodePtr)
+			inputs, err := parseIngestInputs(raw, useStdin, roleFlag, toolFlag, exitCodePtr)
 			if err != nil {
 				return WrapExitError(2, err)
 			}
@@ -87,7 +97,7 @@ func newIngestCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = ss.Close() }()
 
-			chunks, err := ss.IngestChunks(cmd.Context(), sessionFlag, harnessFlag, workspaceFlag, inputs)
+			chunks, err := ss.IngestChunksWithOptions(cmd.Context(), sessionFlag, harnessFlag, workspaceFlag, inputs, dedupeFlag)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -124,6 +134,7 @@ func newIngestCmd(app *App) *cobra.Command {
 	cmd.Flags().IntVar(&exitCodeFlag, "exit-code", 0, "Command exit code (omit for NULL)")
 	cmd.Flags().BoolVar(&stdinFlag, "stdin", false, "Read JSONL or plain text from stdin")
 	cmd.Flags().StringVar(&fileFlag, "file", "", "Read JSONL from file path")
+	cmd.Flags().BoolVar(&dedupeFlag, "dedupe", false, "Skip chunks whose (session_id, content_hash) already exists")
 	return cmd
 }
 
@@ -220,6 +231,19 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		})
 	}
 	return inputs, nil
+}
+
+func isPipedStdin(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	mode := info.Mode()
+	return mode&os.ModeNamedPipe != 0 || mode.IsRegular()
 }
 
 func isStructuredTurnLine(line string) bool {

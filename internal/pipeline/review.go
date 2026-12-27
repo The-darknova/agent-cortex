@@ -58,6 +58,9 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 		)
 		if existing != nil {
 			targetName = existing.Entity.CanonicalName
+			if existing.Entity.Source == "user_direct" {
+				source = "user_direct"
+			}
 			if action == "edit" && existing.Entity.Source == "user_direct" {
 				// Preserve user_direct type and existing attribute values when only summary is edited.
 				entType = existing.Entity.Type
@@ -102,7 +105,11 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 		case "rule":
 			r, err := cs.FindRuleByIDOrTitle(ctx, ref.TargetNameOrID)
 			if err == nil {
-				if _, uerr := cs.UpdateRule(ctx, r.ID, "", updated, "", "active", "digest_reviewed", &conf); uerr != nil {
+				src := "digest_reviewed"
+				if r.Source == "user_direct" {
+					src = "user_direct"
+				}
+				if _, uerr := cs.UpdateRule(ctx, r.ID, "", updated, "", "active", src, &conf); uerr != nil {
 					return uerr
 				}
 			} else if errors.Is(err, store.ErrNotFound) {
@@ -123,9 +130,13 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 		default:
 			var entType string
 			canonical := ref.TargetNameOrID
+			src := "digest_reviewed"
 			if existing, err := cs.GetEntity(ctx, ref.TargetNameOrID); err == nil {
 				canonical = existing.Entity.CanonicalName
 				entType = existing.Entity.Type
+				if existing.Entity.Source == "user_direct" {
+					src = "user_direct"
+				}
 			} else if !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
@@ -134,7 +145,7 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 				Type:          entType,
 				Summary:       &updated,
 				Confidence:    &conf,
-				Source:        "digest_reviewed",
+				Source:        src,
 			}); err != nil {
 				return err
 			}
@@ -152,7 +163,11 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 		}
 		if existing != nil && existing.ID != item.ID {
 			conf := item.Confidence
-			if _, uerr := cs.UpdateRule(ctx, existing.ID, item.Title, newContent, item.Scope, "active", "digest_reviewed", &conf); uerr != nil {
+			src := "digest_reviewed"
+			if existing.Source == "user_direct" {
+				src = "user_direct"
+			}
+			if _, uerr := cs.UpdateRule(ctx, existing.ID, item.Title, newContent, item.Scope, "active", src, &conf); uerr != nil {
 				return uerr
 			}
 			return cs.SoftDeleteRuleByID(ctx, item.ID)

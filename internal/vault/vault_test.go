@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -238,5 +239,72 @@ func TestVaultCRUDDotEnvAndTombstone(t *testing.T) {
 	}
 	if list := v2.List(""); len(list) != 2 {
 		t.Fatalf("List count = %d, want 2", len(list))
+	}
+}
+
+func TestVaultErrorMessagesAndDotEnvEscapes(t *testing.T) {
+	// 1. ParseDotEnv unescapes \n, \r, \t inside double quotes.
+	pairs, err := ParseDotEnv([]byte("ESC=\"line1\\nline2\\r\\tend\"\n"))
+	if err != nil {
+		t.Fatalf("ParseDotEnv escapes: %v", err)
+	}
+	if len(pairs) != 1 || pairs[0].Value != "line1\nline2\r\tend" {
+		t.Fatalf("unexpected escaped value: %+v", pairs)
+	}
+
+	// 2. Wrong passphrase error says decryption failed and does NOT say "no passphrase available".
+	t.Setenv("CORTEX_PASSPHRASE", "right-pw")
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+	v, err := Open(vaultPath, "DEV1", PassphraseOptions{UnlockMethod: "passphrase", CreateIfMissing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	t.Setenv("CORTEX_PASSPHRASE", "wrong-pw")
+	_, err = Open(vaultPath, "DEV1", PassphraseOptions{UnlockMethod: "passphrase"})
+	if !errors.Is(err, ErrAuthDenied) || !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("expected ErrAuthDenied+ErrDecryptFailed, got %v", err)
+	}
+	if strings.Contains(err.Error(), "no passphrase available") {
+		t.Fatalf("wrong passphrase error misleadingly claimed no passphrase available: %v", err)
+	}
+}
+
+func TestOpenWarnsOnPermissiveVaultMode(t *testing.T) {
+	t.Setenv("CORTEX_PASSPHRASE", "mode-warn-pw")
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+
+	v, err := Open(vaultPath, "DEV1", PassphraseOptions{
+		UnlockMethod:    "passphrase",
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	if err := os.Chmod(vaultPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf bytes.Buffer
+	v2, err := Open(vaultPath, "DEV1", PassphraseOptions{
+		UnlockMethod: "passphrase",
+		WarnWriter:   &warnBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2.Close()
+
+	if !strings.Contains(warnBuf.String(), "0644") || !strings.Contains(warnBuf.String(), "chmod 600") {
+		t.Fatalf("expected permission warning for 0644 vault.enc, got %q", warnBuf.String())
 	}
 }
