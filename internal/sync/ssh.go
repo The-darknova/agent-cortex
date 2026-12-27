@@ -170,6 +170,14 @@ func (b *SSHBackend) snapshotFilename() string {
 }
 
 func (b *SSHBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, nil, false)
+}
+
+func (b *SSHBackend) ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, expected, true)
+}
+
+func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState, checkExpected bool) error {
 	sshClient, sftpClient, remoteDir, err := b.dial(ctx)
 	if err != nil {
 		return err
@@ -181,6 +189,29 @@ func (b *SSHBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultByte
 
 	if err := sftpClient.MkdirAll(remoteDir); err != nil {
 		return fmt.Errorf("sftp mkdir %q: %w", remoteDir, err)
+	}
+
+	releaseLock, err := acquireRemoteLock(sftpClient, path.Join(remoteDir, ".cortex-sync.lock"))
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
+	if checkExpected {
+		expectedUpdated := ""
+		if expected != nil {
+			expectedUpdated = expected.UpdatedAt
+		}
+		if curBytes, rerr := sftpReadOptional(sftpClient, path.Join(remoteDir, "manifest.json")); rerr != nil {
+			return rerr
+		} else if len(curBytes) > 0 {
+			var cur Manifest
+			if jerr := json.Unmarshal(curBytes, &cur); jerr == nil && cur.UpdatedAt != expectedUpdated {
+				return ErrSyncConflict
+			}
+		} else if expectedUpdated != "" {
+			return ErrSyncConflict
+		}
 	}
 
 	snapBlob, err := encodeSnapshot(snapshot, b.cfg.EncryptRemoteDB, b.passFn)
@@ -211,6 +242,23 @@ func (b *SSHBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultByte
 		return err
 	}
 	return sftpWriteAtomic(sftpClient, path.Join(remoteDir, "manifest.json"), mBytes)
+}
+
+func acquireRemoteLock(c *sftp.Client, lockPath string) (func(), error) {
+	f, err := c.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		// Clear stale locks older than 2 minutes before failing with ErrSyncConflict.
+		if info, serr := c.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+			_ = c.Remove(lockPath)
+			f, err = c.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: lock busy at %s", ErrSyncConflict, lockPath)
+		}
+	}
+	_, _ = f.Write([]byte(store.NowUTC()))
+	_ = f.Close()
+	return func() { _ = c.Remove(lockPath) }, nil
 }
 
 func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {

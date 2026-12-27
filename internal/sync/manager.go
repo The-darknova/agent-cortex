@@ -66,9 +66,14 @@ func (m *Manager) exportLocalSnapshot(ctx context.Context) (*SyncSnapshot, error
 
 // Pull fetches remote state, merges cortex.db via FK-safe LWW, and merges vault.enc ciphertext/entries.
 func (m *Manager) Pull(ctx context.Context) (*SyncSummary, error) {
+	sum, _, err := m.pullState(ctx)
+	return sum, err
+}
+
+func (m *Manager) pullState(ctx context.Context) (*SyncSummary, *RemoteState, error) {
 	remote, err := m.backend.Pull(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	summary := &SyncSummary{
@@ -80,11 +85,11 @@ func (m *Manager) Pull(ctx context.Context) (*SyncSummary, error) {
 	if remote != nil && remote.Snapshot != nil {
 		local, err := m.exportLocalSnapshot(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		merged := MergeSnapshots(local, remote.Snapshot)
 		if err := m.cs.ApplyMergedSnapshot(ctx, merged, "last_pull_at"); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		summary.Entities = len(merged.Entities)
 		summary.Aliases = len(merged.Aliases)
@@ -98,52 +103,65 @@ func (m *Manager) Pull(ctx context.Context) (*SyncSummary, error) {
 		vaultPath := filepath.Join(m.cfg.Core.DataDir, "vault.enc")
 		updated, err := MergeVaultFiles(vaultPath, remote.VaultBytes, m.passFn)
 		if err != nil {
-			return nil, fmt.Errorf("merge vault.enc: %w", err)
+			return nil, nil, fmt.Errorf("merge vault.enc: %w", err)
 		}
 		summary.VaultUpdated = updated
 	}
 
-	return summary, nil
+	return summary, remote, nil
 }
 
 // Push pulls and LWW-merges any existing remote state first to prevent clobbering concurrent remote edits,
-// then pushes the merged cortex.db snapshot and vault.enc ciphertext.
+// then pushes the merged cortex.db snapshot and vault.enc ciphertext using optimistic locking when supported.
 func (m *Manager) Push(ctx context.Context) (*SyncSummary, error) {
-	if _, err := m.Pull(ctx); err != nil {
-		return nil, fmt.Errorf("pre-push pull: %w", err)
-	}
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		_, remoteState, err := m.pullState(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("pre-push pull: %w", err)
+		}
 
-	snap, err := m.exportLocalSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
+		snap, err := m.exportLocalSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
 
-	var vaultBytes []byte
-	vaultPath := filepath.Join(m.cfg.Core.DataDir, "vault.enc")
-	if b, err := os.ReadFile(vaultPath); err == nil {
-		vaultBytes = b
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read local vault.enc: %w", err)
-	}
+		var vaultBytes []byte
+		vaultPath := filepath.Join(m.cfg.Core.DataDir, "vault.enc")
+		if b, err := os.ReadFile(vaultPath); err == nil {
+			vaultBytes = b
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read local vault.enc: %w", err)
+		}
 
-	if err := m.backend.Push(ctx, snap, vaultBytes); err != nil {
-		return nil, err
-	}
+		if opt, ok := m.backend.(OptimisticSyncBackend); ok {
+			err = opt.ConditionalPush(ctx, snap, vaultBytes, remoteState)
+		} else {
+			err = m.backend.Push(ctx, snap, vaultBytes)
+		}
+		if errors.Is(err, ErrSyncConflict) && attempt+1 < maxAttempts {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
 
-	now := store.NowUTC()
-	if err := m.cs.SetSyncMeta(ctx, "last_push_at", now); err != nil {
-		return nil, err
-	}
+		now := store.NowUTC()
+		if err := m.cs.SetSyncMeta(ctx, "last_push_at", now); err != nil {
+			return nil, err
+		}
 
-	return &SyncSummary{
-		Backend:   m.backend.Name(),
-		Action:    "push",
-		Entities:  len(snap.Entities),
-		Aliases:   len(snap.Aliases),
-		Relations: len(snap.Relations),
-		Rules:     len(snap.Rules),
-		Timestamp: now,
-	}, nil
+		return &SyncSummary{
+			Backend:   m.backend.Name(),
+			Action:    "push",
+			Entities:  len(snap.Entities),
+			Aliases:   len(snap.Aliases),
+			Relations: len(snap.Relations),
+			Rules:     len(snap.Rules),
+			Timestamp: now,
+		}, nil
+	}
+	return nil, ErrSyncConflict
 }
 
 // Status reports remote reachability and local sync_meta timestamps.

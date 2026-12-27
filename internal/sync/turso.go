@@ -53,6 +53,7 @@ type hranaRequest struct {
 }
 
 type hranaPipelineReq struct {
+	Baton    string         `json:"baton,omitempty"`
 	Requests []hranaRequest `json:"requests"`
 }
 
@@ -65,8 +66,9 @@ type hranaRespItem struct {
 	Response *struct {
 		Type   string `json:"type"`
 		Result *struct {
-			Cols []hranaCol     `json:"cols"`
-			Rows [][]hranaValue `json:"rows"`
+			Cols             []hranaCol     `json:"cols"`
+			Rows             [][]hranaValue `json:"rows"`
+			AffectedRowCount int            `json:"affected_row_count"`
 		} `json:"result"`
 	} `json:"response"`
 	Error *struct {
@@ -75,6 +77,8 @@ type hranaRespItem struct {
 }
 
 type hranaPipelineResp struct {
+	Baton   string          `json:"baton,omitempty"`
+	BaseURL string          `json:"base_url,omitempty"`
 	Results []hranaRespItem `json:"results"`
 }
 
@@ -121,15 +125,24 @@ func (b *TursoBackend) execPipeline(ctx context.Context, stmts []hranaStmt) (*hr
 	if err != nil {
 		return nil, err
 	}
+	return b.execStream(ctx, endpoint, token, "", stmts, true)
+}
 
-	reqs := make([]hranaRequest, 0, len(stmts)+1)
+func (b *TursoBackend) execStream(ctx context.Context, endpoint, token, baton string, stmts []hranaStmt, closeStream bool) (*hranaPipelineResp, error) {
+	capLen := len(stmts)
+	if closeStream {
+		capLen++
+	}
+	reqs := make([]hranaRequest, 0, capLen)
 	for i := range stmts {
 		s := stmts[i]
 		reqs = append(reqs, hranaRequest{Type: "execute", Stmt: &s})
 	}
-	reqs = append(reqs, hranaRequest{Type: "close"})
+	if closeStream {
+		reqs = append(reqs, hranaRequest{Type: "close"})
+	}
 
-	body, err := json.Marshal(hranaPipelineReq{Requests: reqs})
+	body, err := json.Marshal(hranaPipelineReq{Baton: baton, Requests: reqs})
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +180,7 @@ func (b *TursoBackend) execPipeline(ctx context.Context, stmts []hranaStmt) (*hr
 	}
 	for i, item := range parsed.Results {
 		if item.Type == "error" && item.Error != nil {
-			return nil, fmt.Errorf("turso statement %d error: %s", i, item.Error.Message)
+			return &parsed, fmt.Errorf("turso statement %d error: %s", i, item.Error.Message)
 		}
 	}
 	return &parsed, nil
@@ -195,12 +208,23 @@ func (b *TursoBackend) ensureSchema(ctx context.Context) error {
 }
 
 func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, nil, false)
+}
+
+func (b *TursoBackend) ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error {
+	return b.pushConditional(ctx, snapshot, vaultBytes, expected, true)
+}
+
+func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState, checkExpected bool) error {
 	if err := b.ensureSchema(ctx); err != nil {
 		return err
 	}
-	now := store.NowUTC()
-	var stmts []hranaStmt
+	endpoint, token, err := b.endpoint()
+	if err != nil {
+		return err
+	}
 
+	now := store.NowUTC()
 	manifest := Manifest{
 		SchemaVersion: SnapshotSchemaVersion,
 		DeviceID:      snapshot.DeviceID,
@@ -208,13 +232,86 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 		Encrypted:     b.cfg.EncryptRemoteDB,
 	}
 
+	var encBlob []byte
 	if b.cfg.EncryptRemoteDB {
-		encBlob, err := encodeSnapshot(snapshot, true, b.passFn)
+		encBlob, err = encodeSnapshot(snapshot, true, b.passFn)
 		if err != nil {
 			return err
 		}
 		manifest.SnapshotSHA256 = SHA256Hex(encBlob)
-		stmts = append(stmts, hranaStmt{
+	}
+	var vaultSHA string
+	if len(vaultBytes) > 0 {
+		vaultSHA = SHA256Hex(vaultBytes)
+		manifest.VaultSHA256 = vaultSHA
+	}
+
+	mBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+
+	// Step 1: open BEGIN IMMEDIATE transaction and perform manifest CAS before writing any rows/blobs.
+	var manifestStmt hranaStmt
+	if checkExpected && expected != nil && expected.ManifestJSON != "" {
+		manifestStmt = hranaStmt{
+			SQL:  `UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?`,
+			Args: []hranaValue{textVal(string(mBytes)), textVal(expected.ManifestJSON)},
+		}
+	} else if checkExpected {
+		manifestStmt = hranaStmt{
+			SQL:  `INSERT OR IGNORE INTO cortex_sync_meta(key, value) VALUES('manifest', ?)`,
+			Args: []hranaValue{textVal(string(mBytes))},
+		}
+	} else {
+		manifestStmt = hranaStmt{
+			SQL:  `INSERT INTO cortex_sync_meta(key, value) VALUES('manifest', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			Args: []hranaValue{textVal(string(mBytes))},
+		}
+	}
+
+	step1 := []hranaStmt{
+		{SQL: `BEGIN IMMEDIATE`},
+		manifestStmt,
+	}
+	if !b.cfg.EncryptRemoteDB {
+		// Read existing entity IDs/names inside the locked transaction to avoid TOCTOU races.
+		step1 = append(step1, hranaStmt{SQL: `SELECT id, canonical_name FROM entities`})
+	}
+
+	resp1, err := b.execStream(ctx, endpoint, token, "", step1, false)
+	if resp1 != nil && resp1.BaseURL != "" {
+		endpoint = strings.TrimRight(resp1.BaseURL, "/") + "/v2/pipeline"
+	}
+	baton := ""
+	if resp1 != nil {
+		baton = resp1.Baton
+	}
+	rollback := func() {
+		if baton != "" {
+			_, _ = b.execStream(ctx, endpoint, token, baton, []hranaStmt{{SQL: `ROLLBACK`}}, true)
+		}
+	}
+	if err != nil {
+		rollback()
+		return err
+	}
+
+	if checkExpected {
+		affected := 0
+		if len(resp1.Results) > 1 && resp1.Results[1].Response != nil && resp1.Results[1].Response.Result != nil {
+			affected = resp1.Results[1].Response.Result.AffectedRowCount
+		}
+		if affected == 0 {
+			rollback()
+			return ErrSyncConflict
+		}
+	}
+
+	// Step 2: apply all blob/row writes and COMMIT on the same interactive Hrana stream.
+	var writeStmts []hranaStmt
+	if b.cfg.EncryptRemoteDB {
+		writeStmts = append(writeStmts, hranaStmt{
 			SQL: `INSERT INTO cortex_sync_blobs(id, payload_b64, updated_at, device_id) VALUES('primary', ?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload_b64=excluded.payload_b64, updated_at=excluded.updated_at, device_id=excluded.device_id`,
 			Args: []hranaValue{
 				textVal(base64.StdEncoding.EncodeToString(encBlob)),
@@ -223,11 +320,6 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			},
 		})
 	} else {
-		// Read existing entity IDs/names to remove only colliding stale IDs instead of wiping entire tables.
-		existingResp, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT id, canonical_name FROM entities`}})
-		if err != nil {
-			return err
-		}
 		desiredByID := make(map[string]string, len(snapshot.Entities))
 		desiredByName := make(map[string]string, len(snapshot.Entities))
 		for _, e := range snapshot.Entities {
@@ -235,7 +327,7 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			desiredByName[e.CanonicalName] = e.ID
 		}
 		var staleIDs []string
-		for _, r := range getRows(existingResp, 0) {
+		for _, r := range getRows(resp1, 2) {
 			if len(r) < 2 {
 				continue
 			}
@@ -248,9 +340,8 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			}
 		}
 
-		stmts = append(stmts, hranaStmt{SQL: `BEGIN`})
 		for _, sid := range staleIDs {
-			stmts = append(stmts,
+			writeStmts = append(writeStmts,
 				hranaStmt{SQL: `DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?`, Args: []hranaValue{textVal(sid), textVal(sid)}},
 				hranaStmt{SQL: `DELETE FROM entity_aliases WHERE entity_id = ?`, Args: []hranaValue{textVal(sid)}},
 				hranaStmt{SQL: `DELETE FROM entities WHERE id = ?`, Args: []hranaValue{textVal(sid)}},
@@ -258,7 +349,7 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 		}
 		for _, e := range snapshot.Entities {
 			attrJSON, _ := json.Marshal(e.Attributes)
-			stmts = append(stmts, hranaStmt{
+			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO entities(id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET canonical_name=excluded.canonical_name, type=excluded.type, summary=excluded.summary, attributes=excluded.attributes, confidence=excluded.confidence, source=excluded.source, device_id=excluded.device_id, created_at=excluded.created_at, updated_at=excluded.updated_at, deleted_at=excluded.deleted_at`,
@@ -270,7 +361,7 @@ ON CONFLICT(id) DO UPDATE SET canonical_name=excluded.canonical_name, type=exclu
 			})
 		}
 		for _, a := range snapshot.Aliases {
-			stmts = append(stmts, hranaStmt{
+			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
 VALUES(?, ?, ?, ?, ?)
 ON CONFLICT(alias) DO UPDATE SET entity_id=excluded.entity_id, updated_at=excluded.updated_at, device_id=excluded.device_id, deleted_at=excluded.deleted_at`,
@@ -281,7 +372,7 @@ ON CONFLICT(alias) DO UPDATE SET entity_id=excluded.entity_id, updated_at=exclud
 		}
 		for _, r := range snapshot.Relations {
 			metaJSON, _ := json.Marshal(r.Metadata)
-			stmts = append(stmts, hranaStmt{
+			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET from_entity_id=excluded.from_entity_id, relation_type=excluded.relation_type, to_entity_id=excluded.to_entity_id, metadata=excluded.metadata, device_id=excluded.device_id, updated_at=excluded.updated_at, deleted_at=excluded.deleted_at`,
@@ -292,7 +383,7 @@ ON CONFLICT(id) DO UPDATE SET from_entity_id=excluded.from_entity_id, relation_t
 			})
 		}
 		for _, r := range snapshot.Rules {
-			stmts = append(stmts, hranaStmt{
+			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, content=excluded.content, scope=excluded.scope, confidence=excluded.confidence, source=excluded.source, status=excluded.status, device_id=excluded.device_id, created_at=excluded.created_at, updated_at=excluded.updated_at, deleted_at=excluded.deleted_at`,
@@ -306,33 +397,27 @@ ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, 
 	}
 
 	if len(vaultBytes) > 0 {
-		sha := SHA256Hex(vaultBytes)
-		manifest.VaultSHA256 = sha
-		stmts = append(stmts, hranaStmt{
+		writeStmts = append(writeStmts, hranaStmt{
 			SQL: `INSERT INTO cortex_vault_blobs(id, data_b64, sha256, updated_at, device_id) VALUES('primary', ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_b64=excluded.data_b64, sha256=excluded.sha256, updated_at=excluded.updated_at, device_id=excluded.device_id`,
 			Args: []hranaValue{
 				textVal(base64.StdEncoding.EncodeToString(vaultBytes)),
-				textVal(sha),
+				textVal(vaultSHA),
 				textVal(now),
 				textVal(snapshot.DeviceID),
 			},
 		})
 	}
 
-	mBytes, err := json.Marshal(manifest)
+	writeStmts = append(writeStmts, hranaStmt{SQL: `COMMIT`})
+	resp2, err := b.execStream(ctx, endpoint, token, baton, writeStmts, true)
 	if err != nil {
+		if resp2 != nil && resp2.Baton != "" {
+			baton = resp2.Baton
+		}
+		rollback()
 		return err
 	}
-	stmts = append(stmts, hranaStmt{
-		SQL:  `INSERT INTO cortex_sync_meta(key, value) VALUES('manifest', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		Args: []hranaValue{textVal(string(mBytes))},
-	})
-	if !b.cfg.EncryptRemoteDB {
-		stmts = append(stmts, hranaStmt{SQL: `COMMIT`})
-	}
-
-	_, err = b.execPipeline(ctx, stmts)
-	return err
+	return nil
 }
 
 func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
@@ -366,7 +451,9 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		hasManifest bool
 	)
 	if rows := getRows(resp, 0); len(rows) > 0 && len(rows[0]) > 0 {
-		if err := json.Unmarshal([]byte(valStr(rows[0][0])), &manifest); err != nil {
+		rawManifest := valStr(rows[0][0])
+		state.ManifestJSON = rawManifest
+		if err := json.Unmarshal([]byte(rawManifest), &manifest); err != nil {
 			return nil, fmt.Errorf("turso decode manifest: %w", err)
 		}
 		hasManifest = true

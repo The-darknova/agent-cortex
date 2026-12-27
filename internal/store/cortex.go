@@ -126,7 +126,32 @@ WHERE LOWER(canonical_name) = LOWER(?)
 LIMIT 1`, name).Scan(&entityID, &existingTyp, &existingSum, &existingRaw, &existingCnf, &createdAt)
 	if err == nil {
 		found = true
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	} else if errors.Is(err, sql.ErrNoRows) {
+		// SQLite LOWER() only folds ASCII; fall back to Unicode case-folding via Go strings.ToLower.
+		targetFold := strings.ToLower(name)
+		rows, qerr := tx.QueryContext(ctx, `SELECT id, canonical_name, type, summary, attributes, confidence, created_at FROM entities`)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var rid, rname, rtyp, rsum, rraw, rcat string
+			var rcnf float64
+			if serr := rows.Scan(&rid, &rname, &rtyp, &rsum, &rraw, &rcnf, &rcat); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			if strings.ToLower(rname) == targetFold {
+				entityID, existingTyp, existingSum, existingRaw, existingCnf, createdAt = rid, rtyp, rsum, rraw, rcnf, rcat
+				found = true
+				break
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	} else {
 		return nil, err
 	}
 
@@ -245,6 +270,59 @@ FROM entities e
 JOIN entity_aliases a ON a.entity_id = e.id
 WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
 LIMIT 1`, q).Scan(&id)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// Fallback Unicode case-folding for non-ASCII canonical names and aliases.
+		targetFold := strings.ToLower(q)
+		rows, qerr := s.db.QueryContext(ctx, `SELECT id, canonical_name FROM entities WHERE deleted_at IS NULL`)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var rid, rname string
+			if serr := rows.Scan(&rid, &rname); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			if strings.ToLower(rname) == targetFold {
+				id = rid
+				err = nil
+				break
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+
+		if errors.Is(err, sql.ErrNoRows) {
+			arows, aerr := s.db.QueryContext(ctx, `
+SELECT e.id, a.alias
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+			if aerr != nil {
+				return nil, aerr
+			}
+			for arows.Next() {
+				var rid, ralias string
+				if serr := arows.Scan(&rid, &ralias); serr != nil {
+					_ = arows.Close()
+					return nil, serr
+				}
+				if strings.ToLower(ralias) == targetFold {
+					id = rid
+					err = nil
+					break
+				}
+			}
+			if rerr := arows.Err(); rerr != nil {
+				_ = arows.Close()
+				return nil, rerr
+			}
+			_ = arows.Close()
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
