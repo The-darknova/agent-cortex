@@ -75,6 +75,68 @@ func TestScrubWriterMultiEncodingAndChunkedBoundaries(t *testing.T) {
 	}
 }
 
+func TestScrubWriterWrappedBase64JSONDoubleURLAndMultiline(t *testing.T) {
+	// Long secret (> 60 raw bytes -> > 80 base64 chars) with JSON-escapable characters.
+	secret := `sk_live_<&>"\` + strings.Repeat("AbCdEf0123", 7) + "/+?=%"
+	b64Std := base64.StdEncoding.EncodeToString([]byte(secret))
+	b64Wrap76LF := wrapLines(b64Std, 76, "\n")
+	b64Wrap76CRLF := wrapLines(b64Std, 76, "\r\n")
+	b64Wrap64LF := wrapLines(b64Std, 64, "\n")
+	b64Wrap64CRLF := wrapLines(b64Std, 64, "\r\n")
+	jsonHTML := jsonEscapeString(secret, true)
+	jsonPlain := jsonEscapeString(secret, false)
+	doubleURLQ := url.QueryEscape(url.QueryEscape(secret))
+	doubleURLQLow := lowercasePercentHex(doubleURLQ)
+
+	pemLine1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+	pemLine2 := "dGVzdC1tdWx0aWxpbmUtc2VjcmV0LWxpbmUtMTIzNDU2Nzg5MA=="
+	pemSecret := "-----BEGIN PRIVATE KEY-----\n" + pemLine1 + "\n" + pemLine2 + "\n-----END PRIVATE KEY-----"
+
+	secrets := []SecretValue{
+		{Key: "api_tok", Value: []byte(secret)},
+		{Key: "pem_key", Value: []byte(pemSecret)},
+	}
+	payload := strings.Join([]string{
+		"w76lf=" + b64Wrap76LF,
+		"w76crlf=" + b64Wrap76CRLF,
+		"w64lf=" + b64Wrap64LF,
+		"w64crlf=" + b64Wrap64CRLF,
+		"json_html=" + jsonHTML,
+		"json_plain=" + jsonPlain,
+		"durl_up=" + doubleURLQ,
+		"durl_low=" + doubleURLQLow,
+		"pem_l1=" + pemLine1,
+		"pem_l2=" + pemLine2,
+	}, "\n")
+
+	var out bytes.Buffer
+	sw := NewScrubWriter(&out, secrets, []string{"raw", "base64", "hex", "url"})
+	for i := 0; i < len(payload); i++ {
+		if _, err := sw.Write([]byte{payload[i]}); err != nil {
+			t.Fatalf("Write byte %d: %v", i, err)
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	got := out.String()
+	for _, leak := range []string{
+		secret, b64Std, b64Wrap76LF, b64Wrap76CRLF, b64Wrap64LF, b64Wrap64CRLF,
+		jsonHTML, jsonPlain, doubleURLQ, doubleURLQLow, pemLine1, pemLine2,
+	} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("output leaked transformed secret %q:\n%s", leak, got)
+		}
+	}
+	if strings.Count(got, "[REDACTED:api_tok]") != 8 {
+		t.Fatalf("expected 8 api_tok redactions, got %d:\n%s", strings.Count(got, "[REDACTED:api_tok]"), got)
+	}
+	if strings.Count(got, "[REDACTED:pem_key]") != 2 {
+		t.Fatalf("expected 2 pem_key redactions, got %d:\n%s", strings.Count(got, "[REDACTED:pem_key]"), got)
+	}
+}
+
 func TestAllowedBinsCanonicalAndRelativeBypassBlocked(t *testing.T) {
 	shPath, err := exec.LookPath("sh")
 	if err != nil {
