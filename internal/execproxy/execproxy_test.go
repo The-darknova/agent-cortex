@@ -122,6 +122,16 @@ func TestAllowedBinsCanonicalAndRelativeBypassBlocked(t *testing.T) {
 	if err := CheckAllowedBins(symSh, resolvedSym, false, []string{shPath}); err != nil {
 		t.Fatalf("expected symlink resolving to %s to match allowed %s: %v", shPath, shPath, err)
 	}
+
+	// Caller PATH hijacking must NOT bypass bare allowed_bins=["sh"]
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hijackedSh, usedHijackPath, err := ResolveBinary("sh")
+	if err != nil || !usedHijackPath || hijackedSh != fakeSh {
+		t.Fatalf("expected hijacked sh resolution to %s, got (%q, %v, %v)", fakeSh, hijackedSh, usedHijackPath, err)
+	}
+	if err := CheckAllowedBins("sh", hijackedSh, true, []string{"sh"}); err == nil {
+		t.Fatalf("expected caller PATH-hijacked sh (%s) to be blocked when allowed_bins=[sh]", hijackedSh)
+	}
 }
 
 func TestRunStripsCortexEnvAndPropagatesExitCodeAndFlushesOnNonZero(t *testing.T) {
