@@ -116,7 +116,7 @@ func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
 	if err != nil {
 		clear(pw)
 		if errors.Is(err, ErrDecryptFailed) {
-			return nil, fmt.Errorf("%w: %v", ErrAuthDenied, err)
+			return nil, fmt.Errorf("%w: %w", ErrAuthDenied, err)
 		}
 		return nil, err
 	}
@@ -375,8 +375,21 @@ func parseDotEnvValue(raw string) (string, error) {
 		for i := 1; i < len(v); i++ {
 			if quote == '"' && v[i] == '\\' && i+1 < len(v) {
 				next := v[i+1]
-				if next == '"' || next == '\\' {
+				switch next {
+				case '"', '\\':
 					b.WriteByte(next)
+					i++
+					continue
+				case 'n':
+					b.WriteByte('\n')
+					i++
+					continue
+				case 'r':
+					b.WriteByte('\r')
+					i++
+					continue
+				case 't':
+					b.WriteByte('\t')
 					i++
 					continue
 				}
