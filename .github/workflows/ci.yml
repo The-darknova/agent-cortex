@@ -20,6 +20,9 @@ jobs:
       - name: Run full check (lint, race tests, static tests, static build)
         run: make check
 
+      - name: Verify packaging recipe parity
+        run: bash packaging/scripts/check-packaging.sh
+
       - name: Verify static binary and CLI smoke checks
         run: |
           file bin/cortex
