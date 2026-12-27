@@ -13,6 +13,7 @@ func newRuleCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "rule",
 		Short: "Manage curated rules and preferences",
+		RunE:  parentSubcommandRunE,
 	}
 
 	var (

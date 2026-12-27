@@ -46,6 +46,7 @@ type DigestResult struct {
 	PurgedExpired     int      `json:"purged_expired"`
 	DryRun            bool     `json:"dry_run"`
 	AutoSynced        bool     `json:"auto_synced"`
+	AutoSyncWarning   string   `json:"auto_sync_warning,omitempty"`
 	Plan              []string `json:"plan,omitempty"`
 }
 
@@ -150,11 +151,17 @@ func RunDigest(ctx context.Context, cfg *config.Config, cs *store.CortexStore, s
 	// Optional non-fatal auto-sync after Stage 4 commits locally.
 	if cfg.Sync.AutoSyncOnDigest {
 		if !isSyncConfigured(cfg.Sync) {
-			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not configured", cfg.Sync.Backend)
+			msg := fmt.Sprintf("auto-sync skipped: sync backend %q not configured", cfg.Sync.Backend)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else if opts.AutoSync == nil {
-			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not attached", cfg.Sync.Backend)
+			msg := fmt.Sprintf("auto-sync skipped: sync backend %q not attached", cfg.Sync.Backend)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else if syncErr := opts.AutoSync(ctx); syncErr != nil {
-			warnStderr(opts.Stderr, "auto-sync warning (local digest kept): %v", syncErr)
+			msg := fmt.Sprintf("auto-sync warning (local digest kept): %v", syncErr)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else {
 			res.AutoSynced = true
 		}
@@ -192,13 +199,51 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 	}
 	threshold := cfg.Pipeline.AutoMergeConfidence
 
+	var (
+		plannedEntities     map[string]*store.EntityDetail
+		plannedRulesByKey   map[string]*store.Rule
+		plannedRulesByTitle map[string]*store.Rule
+	)
+	if dryRun {
+		plannedEntities = make(map[string]*store.EntityDetail)
+		plannedRulesByKey = make(map[string]*store.Rule)
+		plannedRulesByTitle = make(map[string]*store.Rule)
+	}
+	recordPlannedEntity := func(ed *store.EntityDetail) {
+		if !dryRun || ed == nil {
+			return
+		}
+		plannedEntities[strings.ToLower(ed.Entity.CanonicalName)] = ed
+		for _, a := range ed.Aliases {
+			if strings.TrimSpace(a) != "" {
+				plannedEntities[strings.ToLower(strings.TrimSpace(a))] = ed
+			}
+		}
+	}
+	lookupEntity := func(nameOrAlias string) (*store.EntityDetail, error) {
+		if dryRun {
+			if ed, ok := plannedEntities[strings.ToLower(strings.TrimSpace(nameOrAlias))]; ok {
+				return ed, nil
+			}
+		}
+		return cs.GetEntity(ctx, nameOrAlias)
+	}
+	lookupRuleByTitle := func(target string) (*store.Rule, error) {
+		if dryRun {
+			if r, ok := plannedRulesByTitle[strings.ToLower(strings.TrimSpace(target))]; ok {
+				return r, nil
+			}
+		}
+		return cs.FindRuleByIDOrTitle(ctx, target)
+	}
+
 	// 1. Entities
 	for _, cand := range resp.EntitiesUpsert {
 		name := strings.TrimSpace(cand.CanonicalName)
 		if name == "" {
 			continue
 		}
-		existing, err := cs.GetEntity(ctx, name)
+		existing, err := lookupEntity(name)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
@@ -256,6 +301,38 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		res.EntitiesMerged++
 		if dryRun {
 			res.Plan = append(res.Plan, fmt.Sprintf("merge entity: %s (conf=%.2f)", targetName, cand.Confidence))
+			attrs := make(map[string]string)
+			var aliases []string
+			ent := store.Entity{
+				CanonicalName: targetName,
+				Type:          cand.Type,
+				Summary:       strings.TrimSpace(cand.Summary),
+				Confidence:    cand.Confidence,
+				Source:        "digest_auto",
+			}
+			if existing != nil {
+				ent = existing.Entity
+				for k, v := range existing.Entity.Attributes {
+					attrs[k] = v
+				}
+				aliases = append(aliases, existing.Aliases...)
+				if existing.Entity.Source != "user_direct" {
+					if strings.TrimSpace(cand.Type) != "" {
+						ent.Type = cand.Type
+					}
+					if strings.TrimSpace(cand.Summary) != "" {
+						ent.Summary = strings.TrimSpace(cand.Summary)
+					}
+					ent.Confidence = cand.Confidence
+					ent.Source = "digest_auto"
+				}
+			}
+			for k, v := range cand.Attributes {
+				attrs[k] = v
+			}
+			aliases = append(aliases, cand.Aliases...)
+			ent.Attributes = attrs
+			recordPlannedEntity(&store.EntityDetail{Entity: ent, Aliases: aliases})
 			continue
 		}
 		if existing != nil && existing.Entity.Source == "user_direct" {
@@ -295,7 +372,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 
 	// 2. Rules
 	for _, rc := range resp.RulesUpsert {
-		if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, false); err != nil {
+		if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, false, plannedRulesByKey, plannedRulesByTitle); err != nil {
 			return err
 		}
 	}
@@ -310,7 +387,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 				Scope:      lc.Scope,
 				Confidence: lc.Confidence,
 			}
-			if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, true); err != nil {
+			if err := applyRuleCandidate(ctx, cs, rc, threshold, dryRun, res, true, plannedRulesByKey, plannedRulesByTitle); err != nil {
 				return err
 			}
 		}
@@ -333,7 +410,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		)
 		switch tt {
 		case "entity":
-			d, err := cs.GetEntity(ctx, target)
+			d, err := lookupEntity(target)
 			if err == nil {
 				found = true
 				entDetail = d
@@ -342,7 +419,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 				return err
 			}
 		case "rule":
-			r, err := cs.FindRuleByIDOrTitle(ctx, target)
+			r, err := lookupRuleByTitle(target)
 			if err == nil {
 				found = true
 				ruleTarget = r
@@ -358,6 +435,21 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			res.RefinementsMerged++
 			if dryRun {
 				res.Plan = append(res.Plan, fmt.Sprintf("apply refinement: %s:%s (conf=%.2f)", tt, target, ref.Confidence))
+				if tt == "entity" && entDetail != nil {
+					updatedEnt := *entDetail
+					updatedEnt.Entity.Summary = updated
+					updatedEnt.Entity.Confidence = ref.Confidence
+					updatedEnt.Entity.Source = "digest_auto"
+					recordPlannedEntity(&updatedEnt)
+				} else if tt == "rule" && ruleTarget != nil {
+					updatedRule := *ruleTarget
+					updatedRule.Content = updated
+					updatedRule.Confidence = ref.Confidence
+					updatedRule.Source = "digest_auto"
+					plannedRulesByTitle[strings.ToLower(updatedRule.Title)] = &updatedRule
+					key := strings.ToLower(updatedRule.Category) + "|" + strings.ToLower(updatedRule.Scope) + "|" + strings.ToLower(updatedRule.Title)
+					plannedRulesByKey[key] = &updatedRule
+				}
 				continue
 			}
 			conf := ref.Confidence
@@ -405,7 +497,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 	return nil
 }
 
-func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandidate, threshold float64, dryRun bool, res *DigestResult, isLesson bool) error {
+func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandidate, threshold float64, dryRun bool, res *DigestResult, isLesson bool, plannedByKey, plannedByTitle map[string]*store.Rule) error {
 	content := strings.TrimSpace(rc.Content)
 	if content == "" {
 		return nil
@@ -427,9 +519,17 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 		title = strings.Join(words, " ")
 	}
 
-	existing, err := cs.FindActiveRuleByKey(ctx, cat, title, scope)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
+	ruleKey := strings.ToLower(cat) + "|" + strings.ToLower(scope) + "|" + strings.ToLower(title)
+	var existing *store.Rule
+	var err error
+	if dryRun && plannedByKey != nil {
+		existing = plannedByKey[ruleKey]
+	}
+	if existing == nil {
+		existing, err = cs.FindActiveRuleByKey(ctx, cat, title, scope)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 	}
 
 	conflict := existing != nil && existing.Source == "user_direct" && strings.TrimSpace(existing.Content) != content
@@ -463,6 +563,21 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 	}
 	if dryRun {
 		res.Plan = append(res.Plan, fmt.Sprintf("merge rule (%s): %s (conf=%.2f)", cat, title, rc.Confidence))
+		planned := &store.Rule{
+			Category:   cat,
+			Title:      title,
+			Content:    content,
+			Scope:      scope,
+			Confidence: rc.Confidence,
+			Source:     "digest_auto",
+			Status:     "active",
+		}
+		if plannedByKey != nil {
+			plannedByKey[ruleKey] = planned
+		}
+		if plannedByTitle != nil {
+			plannedByTitle[strings.ToLower(title)] = planned
+		}
 		return nil
 	}
 

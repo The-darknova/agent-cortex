@@ -7,10 +7,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
+
+var stagingANSIRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+// StripANSI removes ANSI CSI and OSC escape sequences from log text.
+func StripANSI(s string) string {
+	return stagingANSIRe.ReplaceAllString(s, "")
+}
 
 // StagingStore wraps local-only staging.db for raw conversation turns and FTS5 log search.
 type StagingStore struct {
@@ -62,7 +71,16 @@ func (s *StagingStore) Path() string { return s.path }
 // IngestChunks upserts the session and inserts chunks + chunks_fts transactionally.
 // When input.TurnIndex <= 0, turn_index auto-increments from the session's current max.
 // When input.ExitCode is nil, SQL NULL is stored.
+// IngestChunks persists conversation turns append-only by default (preserving Stage 1
+// digest deduplication metrics) after stripping ANSI escape codes.
+// Use IngestChunksWithOptions(..., true) to skip duplicate (session_id, content_hash) rows on ingest.
 func (s *StagingStore) IngestChunks(ctx context.Context, sessionID, harness, workspace string, inputs []ChunkInput) ([]Chunk, error) {
+	return s.IngestChunksWithOptions(ctx, sessionID, harness, workspace, inputs, false)
+}
+
+// IngestChunksWithOptions persists conversation turns, stripping ANSI escape codes.
+// When deduplicate is true, chunks matching an existing (session_id, content_hash) are skipped.
+func (s *StagingStore) IngestChunksWithOptions(ctx context.Context, sessionID, harness, workspace string, inputs []ChunkInput, deduplicate bool) ([]Chunk, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	harness = strings.TrimSpace(harness)
 	if sessionID == "" {
@@ -95,8 +113,43 @@ ON CONFLICT(id) DO UPDATE SET
 		return nil, err
 	}
 
+	seenHashes := make(map[string]struct{})
+	if deduplicate {
+		rows, qerr := tx.QueryContext(ctx, `SELECT content_hash FROM chunks WHERE session_id = ?`, sessionID)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var h string
+			if serr := rows.Scan(&h); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			seenHashes[h] = struct{}{}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return nil, rerr
+		}
+		_ = rows.Close()
+	}
+
 	out := make([]Chunk, 0, len(inputs))
 	for _, in := range inputs {
+		cleanedContent := StripANSI(in.Content)
+		role := strings.TrimSpace(in.Role)
+		if role == "" {
+			role = "user"
+		}
+		toolName := strings.TrimSpace(in.ToolName)
+		hash := ContentHash(role, toolName, cleanedContent)
+		if deduplicate {
+			if _, dup := seenHashes[hash]; dup {
+				continue
+			}
+			seenHashes[hash] = struct{}{}
+		}
+
 		turn := in.TurnIndex
 		if turn <= 0 {
 			maxTurn++
@@ -105,12 +158,6 @@ ON CONFLICT(id) DO UPDATE SET
 			maxTurn = turn
 		}
 
-		role := strings.TrimSpace(in.Role)
-		if role == "" {
-			role = "user"
-		}
-		toolName := strings.TrimSpace(in.ToolName)
-		hash := ContentHash(role, toolName, in.Content)
 		id := NewULID()
 		createdAt := NowUTC()
 
@@ -125,13 +172,13 @@ ON CONFLICT(id) DO UPDATE SET
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO chunks(id, session_id, turn_index, role, content, tool_name, exit_code, content_hash, processed, created_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-			id, sessionID, turn, role, in.Content, toolName, exitArg, hash, createdAt); err != nil {
+			id, sessionID, turn, role, cleanedContent, toolName, exitArg, hash, createdAt); err != nil {
 			return nil, fmt.Errorf("insert chunk: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO chunks_fts(chunk_id, session_id, harness, content)
 VALUES(?, ?, ?, ?)`,
-			id, sessionID, harness, in.Content); err != nil {
+			id, sessionID, harness, cleanedContent); err != nil {
 			return nil, fmt.Errorf("insert chunks_fts: %w", err)
 		}
 
@@ -140,7 +187,7 @@ VALUES(?, ?, ?, ?)`,
 			SessionID:   sessionID,
 			TurnIndex:   turn,
 			Role:        role,
-			Content:     in.Content,
+			Content:     cleanedContent,
 			ToolName:    toolName,
 			ExitCode:    exitCopy,
 			ContentHash: hash,
@@ -168,7 +215,7 @@ func (s *StagingStore) SearchLog(ctx context.Context, query, harness string, lim
 	matchExpr := strings.Join(quotedTokens, " OR ")
 
 	q := `
-SELECT c.id, c.session_id, f.harness, c.turn_index, c.role, c.exit_code, c.created_at, c.content
+SELECT c.id, c.session_id, f.harness, c.turn_index, c.role, c.exit_code, c.created_at, c.content, c.content_hash
 FROM chunks_fts f
 JOIN chunks c ON c.id = f.chunk_id
 WHERE chunks_fts MATCH ?`
@@ -177,8 +224,12 @@ WHERE chunks_fts MATCH ?`
 		q += ` AND f.harness = ?`
 		args = append(args, h)
 	}
+	fetchLimit := limit * 4
+	if fetchLimit < 20 {
+		fetchLimit = 20
+	}
 	q += ` ORDER BY bm25(chunks_fts) ASC, c.created_at DESC LIMIT ?`
-	args = append(args, limit)
+	args = append(args, fetchLimit)
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -187,21 +238,31 @@ WHERE chunks_fts MATCH ?`
 	defer func() { _ = rows.Close() }()
 
 	results := []LogSearchResult{}
+	seenHits := make(map[string]struct{}, limit)
 	for rows.Next() {
 		var (
 			r       LogSearchResult
 			exitVal sql.NullInt64
 			content string
+			hash    string
 		)
-		if err := rows.Scan(&r.ChunkID, &r.SessionID, &r.Harness, &r.TurnIndex, &r.Role, &exitVal, &r.CreatedAt, &content); err != nil {
+		if err := rows.Scan(&r.ChunkID, &r.SessionID, &r.Harness, &r.TurnIndex, &r.Role, &exitVal, &r.CreatedAt, &content, &hash); err != nil {
 			return nil, err
 		}
+		dedupeKey := r.SessionID + "\x00" + hash
+		if _, dup := seenHits[dedupeKey]; dup {
+			continue
+		}
+		seenHits[dedupeKey] = struct{}{}
 		if exitVal.Valid {
 			v := int(exitVal.Int64)
 			r.ExitCode = &v
 		}
-		r.Snippet = makeSnippet(content, rawTokens, 20)
+		r.Snippet = makeSnippet(StripANSI(content), rawTokens, 20)
 		results = append(results, r)
+		if len(results) >= limit {
+			break
+		}
 	}
 	return results, rows.Err()
 }
@@ -246,6 +307,7 @@ ORDER BY turn_index ASC, created_at ASC`, sessionID, low, high)
 			v := int(exitVal.Int64)
 			c.ExitCode = &v
 		}
+		c.Content = StripANSI(c.Content)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -321,7 +383,9 @@ type UnprocessedChunk struct {
 	Workspace string `json:"workspace"`
 }
 
-// ListUnprocessedChunks returns up to limit unprocessed chunks ordered by (session_id, turn_index ASC).
+// ListUnprocessedChunks selects up to limit oldest unprocessed chunks FIFO by (created_at, id),
+// then sorts the selected batch by (session_id, turn_index, created_at, id) so intra-session
+// error-to-recovery pairing remains intact.
 func (s *StagingStore) ListUnprocessedChunks(ctx context.Context, limit int) ([]UnprocessedChunk, error) {
 	if limit <= 0 {
 		limit = 200
@@ -332,7 +396,7 @@ SELECT c.id, c.session_id, c.turn_index, c.role, c.content, c.tool_name, c.exit_
 FROM chunks c
 JOIN sessions s ON s.id = c.session_id
 WHERE c.processed = 0
-ORDER BY c.session_id ASC, c.turn_index ASC, c.created_at ASC
+ORDER BY c.created_at ASC, c.id ASC
 LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -357,7 +421,22 @@ LIMIT ?`, limit)
 		}
 		out = append(out, uc)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SessionID != out[j].SessionID {
+			return out[i].SessionID < out[j].SessionID
+		}
+		if out[i].TurnIndex != out[j].TurnIndex {
+			return out[i].TurnIndex < out[j].TurnIndex
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 // MarkChunksProcessed marks the specified chunk IDs as processed = 1.

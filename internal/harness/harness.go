@@ -42,7 +42,7 @@ type harnessSpec struct {
 var registry = []harnessSpec{
 	{
 		name:        "claude-code",
-		description: "Claude Code Stop/PostToolUse hook ingesting turns into staging.db",
+		description: "Claude Code Stop hook ingesting turns into staging.db",
 		scriptSrc:   "templates/claude-code.sh",
 		scriptDst:   "cortex-claude-hook.sh",
 		snippetSrc:  "templates/claude-code.settings.example.json",

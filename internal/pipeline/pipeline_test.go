@@ -546,10 +546,12 @@ func TestScheduleSystemdAndCronBackends(t *testing.T) {
 
 type failingSystemdRunner struct {
 	failOn string
+	calls  []string
 }
 
 func (f *failingSystemdRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
 	cmd := name + " " + strings.Join(args, " ")
+	f.calls = append(f.calls, cmd)
 	if strings.Contains(cmd, f.failOn) {
 		return "", "simulated failure", errors.New("exit 1")
 	}
@@ -565,6 +567,14 @@ func TestCronToOnCalendarLinesAndSystemdRollback(t *testing.T) {
 		{"30 2 * * 0", []string{"Sun *-*-* 02:30:00"}},
 		{"15 9-17/2 1,15 * 1-5", []string{"*-*-01,15 09,11,13,15,17:15:00", "Mon..Fri *-*-* 09,11,13,15,17:15:00"}},
 		{"0 0 1-7 * 1-5", []string{"*-*-01..07 00:00:00", "Mon..Fri *-*-* 00:00:00"}},
+		{"0 0 * * 0-6", []string{"Mon..Sun *-*-* 00:00:00"}},
+		{"0 0 * * 0-7", []string{"Mon..Sun *-*-* 00:00:00"}},
+		{"0 0 * * 0-5", []string{"Sun,Mon..Fri *-*-* 00:00:00"}},
+		{"0 0 * * 0-1", []string{"Sun,Mon *-*-* 00:00:00"}},
+		{"0 0 * * 5-7", []string{"Fri..Sun *-*-* 00:00:00"}},
+		{"5/15 * * * *", []string{"*-*-* *:05,20,35,50:00"}},
+		{"0 0 * * 1/2", []string{"Mon,Wed,Fri,Sun *-*-* 00:00:00"}},
+		{"0 0 * * 0/2", []string{"Sun,Tue,Thu,Sat *-*-* 00:00:00"}},
 	}
 	_, hasAnalyze := exec.LookPath("systemd-analyze")
 	for _, tc := range cases {
@@ -584,9 +594,10 @@ func TestCronToOnCalendarLinesAndSystemdRollback(t *testing.T) {
 		}
 	}
 
-	// Rollback removes newly created unit/timer files if systemctl enable fails.
+	// Rollback removes newly created unit/timer files and reloads daemon if systemctl enable fails.
 	home := t.TempDir()
-	be := &SystemdBackend{Runner: &failingSystemdRunner{failOn: "enable"}, HomeDir: home}
+	runner := &failingSystemdRunner{failOn: "enable"}
+	be := &SystemdBackend{Runner: runner, HomeDir: home}
 	if err := be.Install(context.Background(), "0 */6 * * *", "/usr/local/bin/cortex", "/etc/cortex/config.toml"); err == nil {
 		t.Fatal("expected install error when systemctl enable fails")
 	}
@@ -595,5 +606,76 @@ func TestCronToOnCalendarLinesAndSystemdRollback(t *testing.T) {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected orphan unit %s removed on failure, stat err=%v", p, err)
 		}
+	}
+	reloads := 0
+	for _, c := range runner.calls {
+		if strings.Contains(c, "daemon-reload") {
+			reloads++
+		}
+	}
+	if reloads != 2 {
+		t.Fatalf("expected daemon-reload to run twice (install + rollback), got %d calls: %v", reloads, runner.calls)
+	}
+}
+
+func TestDigestDryRunMatchesLiveSameBatchRefinements(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Core.DataDir = dataDir
+	cfg.Pipeline.AutoMergeConfidence = 0.85
+	cfg.Pipeline.SelfImprove = true
+	cfg.Sync.Backend = "none"
+
+	cs, err := store.OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	ss, err := store.OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	if _, err := ss.IngestChunks(ctx, "s-parity", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "configured nas-01 and playbook rule"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				{CanonicalName: "nas-01", Type: "host", Summary: "Initial NAS summary", Confidence: 0.92},
+			},
+			RulesUpsert: []RuleCandidate{
+				{Category: "playbook", Title: "Backup check", Content: "Run backup verify", Scope: "global", Confidence: 0.91},
+			},
+			Refinements: []Refinement{
+				{TargetType: "entity", TargetNameOrID: "nas-01", UpdatedSummary: "Refined NAS summary", Confidence: 0.95},
+				{TargetType: "rule", TargetNameOrID: "Backup check", UpdatedSummary: "Run backup verify with checksum", Confidence: 0.94},
+			},
+		},
+	}
+
+	dryRes, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: worker, DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run digest: %v", err)
+	}
+	liveRes, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: worker, DryRun: false})
+	if err != nil {
+		t.Fatalf("live digest: %v", err)
+	}
+
+	if dryRes.EntitiesMerged != liveRes.EntitiesMerged ||
+		dryRes.RulesMerged != liveRes.RulesMerged ||
+		dryRes.LessonsMerged != liveRes.LessonsMerged ||
+		dryRes.RefinementsMerged != liveRes.RefinementsMerged ||
+		dryRes.PendingQueued != liveRes.PendingQueued {
+		t.Fatalf("dry-run diverged from live:\n dry: %+v\nlive: %+v", dryRes, liveRes)
+	}
+	if dryRes.RefinementsMerged != 2 || dryRes.PendingQueued != 0 {
+		t.Fatalf("expected 2 refinements merged and 0 pending, got dry=%+v", dryRes)
 	}
 }

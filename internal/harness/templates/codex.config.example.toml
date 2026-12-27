@@ -1,2 +1,3 @@
-# Add to ~/.codex/config.toml to forward turn notifications to agent-cortex:
-notify = ["~/.config/cortex/hooks/codex/cortex-codex-hook.sh"]
+# Add to ~/.codex/config.toml to forward turn notifications to agent-cortex.
+# Replace /home/<user> with your absolute home directory path (TOML command arrays do not expand ~).
+notify = ["/home/<user>/.config/cortex/hooks/codex/cortex-codex-hook.sh"]
