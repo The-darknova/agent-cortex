@@ -2,6 +2,7 @@ package execproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/The-darknova/agent-cortex/internal/store"
@@ -61,6 +63,7 @@ type Options struct {
 	StdinSecret       string
 	ScrubEncodings    []string
 	CredentialEnvVars []string
+	AuditLogPath      string
 
 	OpenCortex func() (*store.CortexStore, error)
 	OpenVault  func() (*vault.Vault, error)
@@ -68,6 +71,37 @@ type Options struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+}
+
+// ExecAuditRecord captures metadata-only execution audit information (never secret values).
+type ExecAuditRecord struct {
+	Timestamp string   `json:"timestamp"`
+	Keys      []string `json:"keys"`
+	Target    string   `json:"target,omitempty"`
+	Binary    string   `json:"binary"`
+	ExitCode  int      `json:"exit_code"`
+	Redacted  bool     `json:"redacted"`
+}
+
+// CheckTargetScope enforces that a secret scoped to something other than "global"
+// matches the target entity's canonical name or one of its active aliases (case-insensitive).
+func CheckTargetScope(secretScope string, target *store.EntityDetail) error {
+	if target == nil {
+		return nil
+	}
+	scope := strings.TrimSpace(secretScope)
+	if scope == "" || strings.EqualFold(scope, "global") {
+		return nil
+	}
+	if strings.EqualFold(scope, target.Entity.CanonicalName) {
+		return nil
+	}
+	for _, alias := range target.Aliases {
+		if strings.EqualFold(scope, alias) {
+			return nil
+		}
+	}
+	return fmt.Errorf("secret scope %q does not match target entity %q", scope, target.Entity.CanonicalName)
 }
 
 type envBinding struct {
@@ -96,6 +130,7 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	}
 
 	// Optional --target entity lookup (exits 1 if missing).
+	var targetDetail *store.EntityDetail
 	extraEnv := make(map[string]string)
 	if strings.TrimSpace(opts.TargetEntity) != "" {
 		if opts.OpenCortex == nil {
@@ -113,6 +148,7 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		if err != nil {
 			return 1, &ExecError{Code: 1, Err: err}
 		}
+		targetDetail = detail
 		extraEnv["CORTEX_TARGET_NAME"] = detail.Entity.CanonicalName
 		extraEnv["CORTEX_TARGET_SUMMARY"] = detail.Entity.Summary
 	}
@@ -143,6 +179,9 @@ func Run(ctx context.Context, opts Options) (int, error) {
 				return 3, &ExecError{Code: 3, Err: fmt.Errorf("secret %q not found in vault", k)}
 			}
 			if err := CheckAllowedBins(opts.Cmd[0], resolvedCmd, usedPathSearch, entry.AllowedBins); err != nil {
+				return 3, &ExecError{Code: 3, Err: fmt.Errorf("secret %q: %w", k, err)}
+			}
+			if err := CheckTargetScope(entry.Scope, targetDetail); err != nil {
 				return 3, &ExecError{Code: 3, Err: fmt.Errorf("secret %q: %w", k, err)}
 			}
 			secretValues[k] = entry
@@ -241,15 +280,62 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	if flushErrErr != nil {
 		return 1, &ExecError{Code: 1, Err: flushErrErr}
 	}
-	if waitErr == nil {
-		return 0, nil
+	exitCode := 0
+	var execRetErr error
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+			execRetErr = &ExecError{Code: 1, Err: waitErr}
+		}
 	}
 
-	var exitErr *exec.ExitError
-	if errors.As(waitErr, &exitErr) {
-		return exitErr.ExitCode(), nil
+	if path := strings.TrimSpace(opts.AuditLogPath); path != "" {
+		keysCopy := make([]string, len(referencedKeys))
+		copy(keysCopy, referencedKeys)
+		sort.Strings(keysCopy)
+		targetName := ""
+		if targetDetail != nil {
+			targetName = targetDetail.Entity.CanonicalName
+		}
+		rec := ExecAuditRecord{
+			Timestamp: store.NowUTC(),
+			Keys:      keysCopy,
+			Target:    targetName,
+			Binary:    resolvedCmd,
+			ExitCode:  exitCode,
+			Redacted:  scrubOut.Redacted() || scrubErr.Redacted(),
+		}
+		if aerr := appendExecAudit(path, rec); aerr != nil && opts.Stderr != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "warning: failed to write exec audit log: %v\n", aerr)
+		}
 	}
-	return 1, &ExecError{Code: 1, Err: waitErr}
+
+	return exitCode, execRetErr
+}
+
+func appendExecAudit(path string, rec ExecAuditRecord) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	_, err = f.Write(line)
+	return err
 }
 
 // ResolveBinary resolves cmd into a canonical symlink-resolved absolute path,

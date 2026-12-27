@@ -308,3 +308,102 @@ func TestOpenWarnsOnPermissiveVaultMode(t *testing.T) {
 		t.Fatalf("expected permission warning for 0644 vault.enc, got %q", warnBuf.String())
 	}
 }
+
+func TestResolveNewPassphrase(t *testing.T) {
+	if _, err := ResolveNewPassphrase(nil); !errors.Is(err, ErrNoPassphrase) {
+		t.Fatalf("nil tty = %v, want ErrNoPassphrase", err)
+	}
+	emptyTTY := &fakeTTY{responses: [][]byte{[]byte("")}}
+	if _, err := ResolveNewPassphrase(emptyTTY); !errors.Is(err, ErrNoPassphrase) {
+		t.Fatalf("empty tty = %v, want ErrNoPassphrase", err)
+	}
+	mismatchTTY := &fakeTTY{responses: [][]byte{[]byte("new-a"), []byte("new-b")}}
+	if _, err := ResolveNewPassphrase(mismatchTTY); !errors.Is(err, ErrAuthDenied) || !strings.Contains(err.Error(), "do not match") {
+		t.Fatalf("mismatch tty = %v, want ErrAuthDenied(do not match)", err)
+	}
+	matchTTY := &fakeTTY{responses: [][]byte{[]byte("new-ok"), []byte("new-ok")}}
+	pw, err := ResolveNewPassphrase(matchTTY)
+	if err != nil || string(pw) != "new-ok" {
+		t.Fatalf("match tty = (%q, %v), want (new-ok, nil)", pw, err)
+	}
+}
+
+func TestVaultRotatePassphrase(t *testing.T) {
+	t.Setenv("CORTEX_PASSPHRASE", "old-passphrase")
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+
+	v, err := Open(vaultPath, "DEV1", PassphraseOptions{
+		UnlockMethod:    "passphrase",
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Set("k1", "val1", "prod", "Primary token", []string{"/usr/bin/curl"}, true, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Set("k2", "val2", "global", "Temp", nil, true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Delete("k2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := v.RotatePassphrase(nil); err == nil {
+		t.Fatalf("expected error on empty new passphrase")
+	}
+
+	oldBlob, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := v.RotatePassphrase([]byte("new-passphrase")); err != nil {
+		t.Fatalf("RotatePassphrase: %v", err)
+	}
+	v.Close()
+
+	info, err := os.Stat(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("vault mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	newBlob, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(oldBlob, newBlob) {
+		t.Fatalf("expected re-encrypted vault bytes to differ")
+	}
+
+	// Old passphrase fails cleanly.
+	t.Setenv("CORTEX_PASSPHRASE", "old-passphrase")
+	if _, err := Open(vaultPath, "DEV1", PassphraseOptions{UnlockMethod: "passphrase"}); !errors.Is(err, ErrAuthDenied) || !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("old passphrase open = %v, want ErrAuthDenied+ErrDecryptFailed", err)
+	}
+
+	// New passphrase unlocks and preserves metadata and tombstones.
+	t.Setenv("CORTEX_PASSPHRASE", "new-passphrase")
+	v2, err := Open(vaultPath, "DEV1", PassphraseOptions{UnlockMethod: "passphrase"})
+	if err != nil {
+		t.Fatalf("new passphrase open: %v", err)
+	}
+	defer v2.Close()
+
+	e1, ok := v2.Get("k1")
+	if !ok || e1.Value != "val1" || e1.Scope != "prod" || e1.Description != "Primary token" || len(e1.AllowedBins) != 1 || e1.AllowedBins[0] != "/usr/bin/curl" {
+		t.Fatalf("unexpected k1 after rotation: %+v (ok=%v)", e1, ok)
+	}
+	if _, ok := v2.Get("k2"); ok {
+		t.Fatalf("expected k2 tombstone to remain deleted after rotation")
+	}
+	if got := v2.ActiveCount(); got != 1 {
+		t.Fatalf("ActiveCount = %d, want 1", got)
+	}
+}

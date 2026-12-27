@@ -198,8 +198,8 @@ unlock_method = "os_keyring"
 scrub_encodings = ["raw", "base64", "hex", "url"]
 
 [sync]
-backend = "ssh"
-auto_sync_on_digest = true
+backend = "none"
+auto_sync_on_digest = false
 encrypt_remote_db = true
 ssh_host = ""
 ssh_port = 22
@@ -226,7 +226,7 @@ Exit codes: `0` success, `1` runtime/I/O error, `2` usage/validation/security-ar
 - **Setup & Config**: `cortex init`, `cortex config show`, `cortex config validate`, `cortex doctor [--check-remote]`, `cortex version`, `cortex completion bash|zsh|fish`
 - **Recall & Memory**: `cortex index`, `cortex recall <query>`, `cortex remember <statement>`, `cortex entity get|set|list|delete`, `cortex rule list|add|delete`
 - **Staging & Logs**: `cortex ingest`, `cortex log search <query>`, `cortex log slice <chunk_id>`
-- **Secrets & Exec Broker** (no plaintext export command exists): `cortex secret set <key>`, `cortex secret import <file.env>`, `cortex secret list`, `cortex secret delete <key>`, `cortex exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]`
+- **Secrets & Exec Broker** (no plaintext export command exists): `cortex secret set <key>`, `cortex secret import <file.env>`, `cortex secret list`, `cortex secret delete <key>`, `cortex secret rotate-passphrase`, `cortex exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]`
 - **Consolidation & Scheduling**: `cortex digest`, `cortex review [--list|--approve <id>|--edit <id> --content <text>|--reject <id>]`, `cortex schedule install|uninstall|status`
 - **Multi-PC Sync**: `cortex sync push|pull|status`
 - **Harness Integration**: `cortex harness list`, `cortex harness print <name>`, `cortex harness install <name>`, `cortex harness watch` (`harnesses.capture_mode = "log_watcher"` polls `harnesses.watch_dirs` every `harnesses.watch_poll_seconds`)

@@ -80,7 +80,7 @@ func TestCLIErgonomicsEntityIngestRememberAndScheduler(t *testing.T) {
 		t.Fatalf("remember constraint --attr exit = %d, want 2 (err=%q)", code, errBuf.String())
 	}
 
-	// 4. Unconfigured auto-sync records AutoSyncWarning in DigestResult (item 1 default change coordinated with #24 item 4).
+	// 4. Fresh default config (sync.backend = "none", auto_sync_on_digest = false) emits no auto-sync warning.
 	cfg := config.DefaultConfig()
 	cfg.Core.DataDir = dataDir
 	cs, err := store.OpenCortex(dataDir)
@@ -94,7 +94,7 @@ func TestCLIErgonomicsEntityIngestRememberAndScheduler(t *testing.T) {
 	}
 	defer func() { _ = ss.Close() }()
 	if _, err := ss.IngestChunks(context.Background(), "s-warn", "generic", "/repo", []store.ChunkInput{
-		{Role: "user", Content: "trigger digest warning check"},
+		{Role: "user", Content: "trigger clean default digest"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,27 @@ func TestCLIErgonomicsEntityIngestRememberAndScheduler(t *testing.T) {
 		Stderr: &warnBuf,
 	})
 	if err != nil {
-		t.Fatalf("RunDigest: %v", err)
+		t.Fatalf("RunDigest (default): %v", err)
+	}
+	if res.AutoSyncWarning != "" || warnBuf.Len() != 0 {
+		t.Fatalf("expected zero auto-sync warnings on default config, warn=%q res.AutoSyncWarning=%q", warnBuf.String(), res.AutoSyncWarning)
+	}
+
+	// Explicit unconfigured auto-sync still records AutoSyncWarning and emits a non-fatal warning.
+	cfg.Sync.Backend = "ssh"
+	cfg.Sync.AutoSyncOnDigest = true
+	if _, err := ss.IngestChunks(context.Background(), "s-warn-2", "generic", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "trigger explicit auto-sync warning check"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	warnBuf.Reset()
+	res, err = pipeline.RunDigest(context.Background(), cfg, cs, ss, pipeline.DigestOptions{
+		Worker: stubDigestWorker{},
+		Stderr: &warnBuf,
+	})
+	if err != nil {
+		t.Fatalf("RunDigest (explicit unconfigured): %v", err)
 	}
 	if !strings.Contains(res.AutoSyncWarning, "not configured") || !strings.Contains(warnBuf.String(), "warning:") {
 		t.Fatalf("expected AutoSyncWarning populated with non-fatal warning, warn=%q res.AutoSyncWarning=%q", warnBuf.String(), res.AutoSyncWarning)

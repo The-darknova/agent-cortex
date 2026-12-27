@@ -202,69 +202,93 @@ VALUES(?, ?, ?, ?)`,
 	return out, nil
 }
 
-// SearchLog searches chunks_fts and returns pointer metadata with a <= 20-word snippet.
-// If sanitized query tokens are empty, skips FTS5 MATCH and returns an empty slice.
+// SearchLog searches chunks_fts and returns pointer metadata with a <= 20-word snippet
+// using AND-first matching with OR fallback.
 func (s *StagingStore) SearchLog(ctx context.Context, query, harness string, limit int) ([]LogSearchResult, error) {
+	return s.SearchLogWithMatch(ctx, query, harness, limit, "auto")
+}
+
+// SearchLogWithMatch searches chunks_fts using the specified match mode:
+// "auto" (AND-first with OR fallback), "all" (strict AND), or "any" (OR).
+func (s *StagingStore) SearchLogWithMatch(ctx context.Context, query, harness string, limit int, matchMode string) ([]LogSearchResult, error) {
 	if limit <= 0 {
 		limit = 5
 	}
-	rawTokens, quotedTokens := SanitizeFTSTokens(query)
+	mode, err := ValidateMatchMode(matchMode)
+	if err != nil {
+		return nil, err
+	}
+	rawTokens, quotedTokens := FilterFTSQueryTokens(query)
 	if len(quotedTokens) == 0 {
 		return []LogSearchResult{}, nil
 	}
-	matchExpr := strings.Join(quotedTokens, " OR ")
 
-	q := `
+	runQuery := func(matchExpr string) ([]LogSearchResult, error) {
+		q := `
 SELECT c.id, c.session_id, f.harness, c.turn_index, c.role, c.exit_code, c.created_at, c.content, c.content_hash
 FROM chunks_fts f
 JOIN chunks c ON c.id = f.chunk_id
 WHERE chunks_fts MATCH ?`
-	args := []any{matchExpr}
-	if h := strings.TrimSpace(harness); h != "" {
-		q += ` AND f.harness = ?`
-		args = append(args, h)
-	}
-	fetchLimit := limit * 4
-	if fetchLimit < 20 {
-		fetchLimit = 20
-	}
-	q += ` ORDER BY bm25(chunks_fts) ASC, c.created_at DESC LIMIT ?`
-	args = append(args, fetchLimit)
+		args := []any{matchExpr}
+		if h := strings.TrimSpace(harness); h != "" {
+			q += ` AND f.harness = ?`
+			args = append(args, h)
+		}
+		fetchLimit := limit * 4
+		if fetchLimit < 20 {
+			fetchLimit = 20
+		}
+		q += ` ORDER BY bm25(chunks_fts) ASC, c.created_at DESC LIMIT ?`
+		args = append(args, fetchLimit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, fmt.Errorf("search chunks_fts: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("search chunks_fts: %w", err)
+		}
+		defer func() { _ = rows.Close() }()
 
-	results := []LogSearchResult{}
-	seenHits := make(map[string]struct{}, limit)
-	for rows.Next() {
-		var (
-			r       LogSearchResult
-			exitVal sql.NullInt64
-			content string
-			hash    string
-		)
-		if err := rows.Scan(&r.ChunkID, &r.SessionID, &r.Harness, &r.TurnIndex, &r.Role, &exitVal, &r.CreatedAt, &content, &hash); err != nil {
-			return nil, err
+		results := []LogSearchResult{}
+		seenHits := make(map[string]struct{}, limit)
+		for rows.Next() {
+			var (
+				r       LogSearchResult
+				exitVal sql.NullInt64
+				content string
+				hash    string
+			)
+			if err := rows.Scan(&r.ChunkID, &r.SessionID, &r.Harness, &r.TurnIndex, &r.Role, &exitVal, &r.CreatedAt, &content, &hash); err != nil {
+				return nil, err
+			}
+			dedupeKey := r.SessionID + "\x00" + hash
+			if _, dup := seenHits[dedupeKey]; dup {
+				continue
+			}
+			seenHits[dedupeKey] = struct{}{}
+			if exitVal.Valid {
+				v := int(exitVal.Int64)
+				r.ExitCode = &v
+			}
+			r.Snippet = makeSnippet(StripANSI(content), rawTokens, 20)
+			results = append(results, r)
+			if len(results) >= limit {
+				break
+			}
 		}
-		dedupeKey := r.SessionID + "\x00" + hash
-		if _, dup := seenHits[dedupeKey]; dup {
-			continue
-		}
-		seenHits[dedupeKey] = struct{}{}
-		if exitVal.Valid {
-			v := int(exitVal.Int64)
-			r.ExitCode = &v
-		}
-		r.Snippet = makeSnippet(StripANSI(content), rawTokens, 20)
-		results = append(results, r)
-		if len(results) >= limit {
-			break
-		}
+		return results, rows.Err()
 	}
-	return results, rows.Err()
+
+	switch mode {
+	case "all":
+		return runQuery(strings.Join(quotedTokens, " AND "))
+	case "any":
+		return runQuery(strings.Join(quotedTokens, " OR "))
+	default: // "auto": AND-first with OR fallback when 0 rows match all tokens.
+		res, err := runQuery(strings.Join(quotedTokens, " AND "))
+		if err != nil || len(res) > 0 || len(quotedTokens) == 1 {
+			return res, err
+		}
+		return runQuery(strings.Join(quotedTokens, " OR "))
+	}
 }
 
 // SliceLog returns chunks in the same session within [target-window, target+window] ordered by turn_index ASC.
