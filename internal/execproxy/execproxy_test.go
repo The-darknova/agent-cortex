@@ -261,3 +261,55 @@ func TestRunStripsCortexEnvAndPropagatesExitCodeAndFlushesOnNonZero(t *testing.T
 		t.Fatalf("expected exit 3 for disallowed binary, got code=%d err=%v", code2, execErr)
 	}
 }
+
+func TestRunPassesThroughStdinWhenStdinSecretUnset(t *testing.T) {
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+	code, err := Run(ctx, Options{
+		Cmd:    []string{"sh", "-c", "cat"},
+		Stdin:  strings.NewReader("hello from pipe\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Run stdin passthrough = (%d, %v), stderr=%q", code, err, stderr.String())
+	}
+	if stdout.String() != "hello from pipe\n" {
+		t.Fatalf("child stdin stdout = %q, want %q", stdout.String(), "hello from pipe\n")
+	}
+
+	// --stdin-secret takes precedence over opts.Stdin.
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+	t.Setenv("CORTEX_PASSPHRASE", "stdin-pw-test")
+	v, err := vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase", CreateIfMissing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Set("s_tok", "secret-stdin-override", "global", "", []string{"sh"}, true, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	code, err = Run(ctx, Options{
+		Cmd:            []string{"sh", "-c", "cat"},
+		Stdin:          strings.NewReader("parent-stdin-ignored"),
+		StdinSecret:    "s_tok",
+		ScrubEncodings: []string{"raw"},
+		OpenVault: func() (*vault.Vault, error) {
+			return vault.Open(vaultPath, "DEV1", vault.PassphraseOptions{UnlockMethod: "passphrase"})
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Run stdin-secret override = (%d, %v), stderr=%q", code, err, stderr.String())
+	}
+	if stdout.String() != "[REDACTED:s_tok]" {
+		t.Fatalf("expected scrubbed stdin secret, got %q", stdout.String())
+	}
+}

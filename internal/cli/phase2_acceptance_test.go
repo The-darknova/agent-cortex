@@ -574,5 +574,14 @@ func TestPhase2BlackBoxAcceptance(t *testing.T) {
 		if strings.TrimSpace(res.Stdout) != want {
 			t.Fatalf("unexpected stdin-echo output:\n got: %q\nwant: %q", strings.TrimSpace(res.Stdout), want)
 		}
+
+		// When --stdin-secret is omitted, piped parent stdin passes straight through to the child.
+		res = h.runWith("", env, "piped payload from parent\n", "exec", "--", helperBin, "stdin-echo")
+		if res.Code != 0 {
+			t.Fatalf("exec stdin passthrough failed (code=%d): %s", res.Code, res.Stderr)
+		}
+		if !strings.Contains(res.Stdout, "stdin=piped payload from parent") {
+			t.Fatalf("expected piped parent stdin in child output, got %q", res.Stdout)
+		}
 	})
 }
