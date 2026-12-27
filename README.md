@@ -71,6 +71,8 @@ cortex harness print claude-code
 cortex harness install claude-code
 ```
 
+`cortex harness install` copies the executable hook script and an example configuration snippet into `~/.config/cortex/hooks/<name>/`; merge the snippet into your harness settings file (`~/.claude/settings.json`, `~/.gemini/settings.json`, or `~/.codex/config.toml`) to enable automatic invocation.
+
 - Or poll local log files/directories incrementally into `staging.db` (configured via `harnesses.capture_mode = "log_watcher"` and `harnesses.watch_dirs`):
 
 ```bash
@@ -92,10 +94,12 @@ CI/release workflows and package recipes live under `.github/workflows/` (`ci.ym
 
 ## Documentation
 
+Engineering specs, roadmap, and ADRs live under `docs/`, while concise user-facing reference docs live under `doc/`:
+
 - [Agent Instructions](AGENTS.md)
-- [Engineering Specification](docs/SPEC.md)
-- [Roadmap](docs/ROADMAP.md)
-- [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
-- [Architecture](doc/architecture.md)
-- [Security Model](doc/security.md)
-- [Multi-PC Sync](doc/sync.md)
+- [Engineering Specification](docs/SPEC.md) (`docs/`)
+- [Roadmap](docs/ROADMAP.md) (`docs/`)
+- [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md) (`docs/`)
+- [Architecture](doc/architecture.md) (`doc/`)
+- [Security Model](doc/security.md) (`doc/`)
+- [Multi-PC Sync](doc/sync.md) (`doc/`)
