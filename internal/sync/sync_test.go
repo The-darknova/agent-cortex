@@ -6,7 +6,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -263,14 +265,16 @@ func startTestSFTPServer(t *testing.T, rootDir string) (addr string, hostPub ssh
 // --- In-process Turso /v2/pipeline Mock Server ---
 
 type memTursoServer struct {
-	mu         sync.Mutex
-	meta       map[string]string
-	vaultBlobs map[string][2]string // data_b64, sha256
-	syncBlobs  map[string]string    // payload_b64
-	entities   map[string][]hranaValue
-	aliases    map[string][]hranaValue
-	relations  map[string][]hranaValue
-	rules      map[string][]hranaValue
+	mu          sync.Mutex
+	meta        map[string]string
+	vaultBlobs  map[string][2]string // data_b64, sha256
+	syncBlobs   map[string]string    // payload_b64
+	entities    map[string][]hranaValue
+	aliases     map[string][]hranaValue
+	relations   map[string][]hranaValue
+	rules       map[string][]hranaValue
+	sqlLog      []string
+	noMetaTable bool
 }
 
 func newMemTursoServer() (*memTursoServer, *httptest.Server) {
@@ -303,6 +307,7 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 				continue
 			}
 			sql := strings.TrimSpace(item.Stmt.SQL)
+			m.sqlLog = append(m.sqlLog, sql)
 			args := item.Stmt.Args
 			var rows [][]hranaValue
 			var stmtErr string
@@ -311,15 +316,35 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 			case strings.HasPrefix(sql, "CREATE TABLE"):
 			case sql == "DELETE FROM relations":
 				m.relations = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?"):
+				eid := valStr(args[0])
+				for k, row := range m.relations {
+					if valStr(row[1]) == eid || valStr(row[3]) == eid {
+						delete(m.relations, k)
+					}
+				}
 			case sql == "DELETE FROM entity_aliases":
 				m.aliases = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM entity_aliases WHERE entity_id = ?"):
+				eid := valStr(args[0])
+				for k, row := range m.aliases {
+					if valStr(row[1]) == eid {
+						delete(m.aliases, k)
+					}
+				}
 			case sql == "DELETE FROM entities":
 				m.entities = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM entities WHERE id = ?"):
+				delete(m.entities, valStr(args[0]))
 			case sql == "DELETE FROM rules":
 				m.rules = map[string][]hranaValue{}
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = valStr(args[0])
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
+				if m.noMetaTable {
+					stmtErr = "no such table: cortex_sync_meta"
+					break
+				}
 				if v, ok := m.meta["manifest"]; ok {
 					rows = [][]hranaValue{{textVal(v)}}
 				}
@@ -662,6 +687,81 @@ func TestTursoPlaintextPushCanonicalNameCollision(t *testing.T) {
 	if err != nil || got.Entity.ID != "E_NEW" || got.Entity.Summary != "new summary" {
 		t.Fatalf("PC A converged entity = (%+v, %v)", got, err)
 	}
+}
+
+func TestSSHEncryptedKeyPassphraseAndTursoReadOnlyStatusAndUpserts(t *testing.T) {
+	// 1. Encrypted PEM private key decrypted via CORTEX_SSH_KEY_PASSPHRASE.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalECPrivateKey(ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	//nolint:staticcheck // testing legacy encrypted PEM block handling supported by x/crypto/ssh.
+	block, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", der, []byte("ssh-key-pass"), x509.PEMCipherAES256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(block)
+
+	t.Setenv("CORTEX_SSH_KEY_PASSPHRASE", "")
+	if _, err := parseSSHPrivateKey(pemBytes); err == nil {
+		t.Fatal("expected error for encrypted SSH key without passphrase")
+	}
+	t.Setenv("CORTEX_SSH_KEY_PASSPHRASE", "ssh-key-pass")
+	if _, err := parseSSHPrivateKey(pemBytes); err != nil {
+		t.Fatalf("expected encrypted SSH key parsed with CORTEX_SSH_KEY_PASSPHRASE, got %v", err)
+	}
+
+	// 2. Turso Status() performs zero CREATE TABLE DDL and handles missing table cleanly.
+	ctx := context.Background()
+	tursoMem, tursoSrv := newMemTursoServer()
+	defer tursoSrv.Close()
+	tursoMem.noMetaTable = true
+
+	cfg := config.DefaultConfig().Sync
+	cfg.Backend = "turso"
+	cfg.EncryptRemoteDB = false
+	cfg.TursoURL = tursoSrv.URL
+	be := NewTursoBackend(cfg, nil)
+
+	st, err := be.Status(ctx)
+	if err != nil || !st.Reachable || st.HasRemote {
+		t.Fatalf("Turso Status on missing table = (%+v, %v)", st, err)
+	}
+	tursoMem.mu.Lock()
+	for _, stmt := range tursoMem.sqlLog {
+		if strings.HasPrefix(stmt, "CREATE TABLE") {
+			tursoMem.mu.Unlock()
+			t.Fatalf("Turso Status() executed DDL statement: %s", stmt)
+		}
+	}
+	tursoMem.noMetaTable = false
+	tursoMem.sqlLog = nil
+	tursoMem.mu.Unlock()
+
+	// 3. Turso plaintext Push() does not execute full-table DELETE wipes.
+	snap := &SyncSnapshot{
+		SchemaVersion: 1,
+		ExportedAt:    store.NowUTC(),
+		DeviceID:      "DEV_A",
+		Entities: []store.Entity{
+			{ID: "E1", CanonicalName: "host-1", Type: "host", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_A", CreatedAt: store.NowUTC(), UpdatedAt: store.NowUTC()},
+		},
+	}
+	if err := be.Push(ctx, snap, nil); err != nil {
+		t.Fatalf("Turso plaintext Push: %v", err)
+	}
+	tursoMem.mu.Lock()
+	for _, stmt := range tursoMem.sqlLog {
+		if stmt == "DELETE FROM entities" || stmt == "DELETE FROM entity_aliases" || stmt == "DELETE FROM relations" || stmt == "DELETE FROM rules" {
+			tursoMem.mu.Unlock()
+			t.Fatalf("Turso plaintext Push() issued full-table wipe: %s", stmt)
+		}
+	}
+	tursoMem.mu.Unlock()
 }
 
 func TestTursoRejectsNonLoopbackHTTPWithBearerToken(t *testing.T) {

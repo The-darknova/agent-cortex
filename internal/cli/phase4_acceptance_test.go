@@ -273,10 +273,26 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 			case strings.HasPrefix(sql, "CREATE TABLE"), sql == "BEGIN", sql == "COMMIT", sql == "ROLLBACK":
 			case sql == "DELETE FROM entities":
 				m.entities = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM entities WHERE id = ?"):
+				delete(m.entities, accValStr(args[0]))
 			case sql == "DELETE FROM entity_aliases":
 				m.aliases = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM entity_aliases WHERE entity_id = ?"):
+				eid := accValStr(args[0])
+				for k, row := range m.aliases {
+					if accValStr(row[1]) == eid {
+						delete(m.aliases, k)
+					}
+				}
 			case sql == "DELETE FROM relations":
 				m.relations = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?"):
+				eid := accValStr(args[0])
+				for k, row := range m.relations {
+					if accValStr(row[1]) == eid || accValStr(row[3]) == eid {
+						delete(m.relations, k)
+					}
+				}
 			case sql == "DELETE FROM rules":
 				m.rules = make(map[string][]accHranaValue)
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):

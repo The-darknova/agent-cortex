@@ -223,13 +223,39 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			},
 		})
 	} else {
-		stmts = append(stmts,
-			hranaStmt{SQL: `BEGIN`},
-			hranaStmt{SQL: `DELETE FROM relations`},
-			hranaStmt{SQL: `DELETE FROM entity_aliases`},
-			hranaStmt{SQL: `DELETE FROM entities`},
-			hranaStmt{SQL: `DELETE FROM rules`},
-		)
+		// Read existing entity IDs/names to remove only colliding stale IDs instead of wiping entire tables.
+		existingResp, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT id, canonical_name FROM entities`}})
+		if err != nil {
+			return err
+		}
+		desiredByID := make(map[string]string, len(snapshot.Entities))
+		desiredByName := make(map[string]string, len(snapshot.Entities))
+		for _, e := range snapshot.Entities {
+			desiredByID[e.ID] = e.CanonicalName
+			desiredByName[e.CanonicalName] = e.ID
+		}
+		var staleIDs []string
+		for _, r := range getRows(existingResp, 0) {
+			if len(r) < 2 {
+				continue
+			}
+			rid, rname := valStr(r[0]), valStr(r[1])
+			if newName, sameID := desiredByID[rid]; sameID && newName == rname {
+				continue
+			}
+			if _, nameConflict := desiredByName[rname]; nameConflict {
+				staleIDs = append(staleIDs, rid)
+			}
+		}
+
+		stmts = append(stmts, hranaStmt{SQL: `BEGIN`})
+		for _, sid := range staleIDs {
+			stmts = append(stmts,
+				hranaStmt{SQL: `DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?`, Args: []hranaValue{textVal(sid), textVal(sid)}},
+				hranaStmt{SQL: `DELETE FROM entity_aliases WHERE entity_id = ?`, Args: []hranaValue{textVal(sid)}},
+				hranaStmt{SQL: `DELETE FROM entities WHERE id = ?`, Args: []hranaValue{textVal(sid)}},
+			)
+		}
 		for _, e := range snapshot.Entities {
 			attrJSON, _ := json.Marshal(e.Attributes)
 			stmts = append(stmts, hranaStmt{
@@ -455,12 +481,13 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 
 func (b *TursoBackend) Status(ctx context.Context) (*BackendStatus, error) {
 	st := &BackendStatus{Backend: "turso", Detail: b.cfg.TursoURL}
-	if err := b.ensureSchema(ctx); err != nil {
-		st.Detail = err.Error()
-		return st, err
-	}
 	resp, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT value FROM cortex_sync_meta WHERE key = 'manifest'`}})
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			st.Reachable = true
+			st.HasRemote = false
+			return st, nil
+		}
 		st.Detail = err.Error()
 		return st, err
 	}
