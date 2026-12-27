@@ -198,8 +198,8 @@ unlock_method = "os_keyring"
 scrub_encodings = ["raw", "base64", "hex", "url"]
 
 [sync]
-backend = "ssh"
-auto_sync_on_digest = true
+backend = "none"
+auto_sync_on_digest = false
 encrypt_remote_db = true
 ssh_host = ""
 ssh_port = 22

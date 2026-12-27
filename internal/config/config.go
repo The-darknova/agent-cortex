@@ -107,8 +107,8 @@ func DefaultConfig() *Config {
 			ScrubEncodings: []string{"raw", "base64", "hex", "url"},
 		},
 		Sync: SyncConfig{
-			Backend:           "ssh",
-			AutoSyncOnDigest:  true,
+			Backend:           "none",
+			AutoSyncOnDigest:  false,
 			EncryptRemoteDB:   true,
 			SSHHost:           "",
 			SSHPort:           22,

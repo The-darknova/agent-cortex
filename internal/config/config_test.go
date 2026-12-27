@@ -16,6 +16,9 @@ func TestDefaultConfigValidates(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("DefaultConfig failed validation: %v", err)
 	}
+	if cfg.Sync.Backend != "none" || cfg.Sync.AutoSyncOnDigest {
+		t.Fatalf("unexpected default sync config: backend=%q auto_sync_on_digest=%t", cfg.Sync.Backend, cfg.Sync.AutoSyncOnDigest)
+	}
 }
 
 func TestResolveConfigPathPrecedence(t *testing.T) {
