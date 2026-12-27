@@ -154,9 +154,9 @@ func TestPhase5BlackBoxAcceptance(t *testing.T) {
 		for _, rel := range []string{
 			"README.md",
 			"skills/SKILL.md",
-			"doc/architecture.md",
-			"doc/security.md",
-			"doc/sync.md",
+			"docs/architecture.md",
+			"docs/security.md",
+			"docs/sync.md",
 		} {
 			raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
 			if err != nil {

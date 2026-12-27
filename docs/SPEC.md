@@ -223,7 +223,7 @@ turso_auth_token_env = "CORTEX_TURSO_TOKEN"
 Global flags: `--compact` (default), `--json`, `--config <path>` (`--compact` and `--json` are mutually exclusive).
 Exit codes: `0` success, `1` runtime/I/O error, `2` usage/validation/security-arg error, `3` policy denial (such as disallowed `allowed_bins`).
 
-- **Setup & Config**: `cortex init`, `cortex config show`, `cortex config validate`, `cortex version`, `cortex completion bash|zsh|fish`
+- **Setup & Config**: `cortex init`, `cortex config show`, `cortex config validate`, `cortex doctor [--check-remote]`, `cortex version`, `cortex completion bash|zsh|fish`
 - **Recall & Memory**: `cortex index`, `cortex recall <query>`, `cortex remember <statement>`, `cortex entity get|set|list|delete`, `cortex rule list|add|delete`
 - **Staging & Logs**: `cortex ingest`, `cortex log search <query>`, `cortex log slice <chunk_id>`
 - **Secrets & Exec Broker** (no plaintext export command exists): `cortex secret set <key>`, `cortex secret import <file.env>`, `cortex secret list`, `cortex secret delete <key>`, `cortex exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]`
@@ -244,4 +244,4 @@ Exit codes: `0` success, `1` runtime/I/O error, `2` usage/validation/security-ar
 - **Phase 4**: Mock/in-process server tests for `ssh`, `s3`, and `turso` verifying deterministic offline LWW merges with tombstones and ciphertext-only `vault.enc` transfer.
 - **Phase 5**: `skills/SKILL.md` and `cortex index` under 200 tokens, harness hooks, docs, static CGO-free build, and per-phase git commits.
 
-See also: [doc/architecture.md](../doc/architecture.md), [doc/security.md](../doc/security.md), and [doc/sync.md](../doc/sync.md).
+See also: [docs/architecture.md](architecture.md), [docs/security.md](security.md), and [docs/sync.md](sync.md).

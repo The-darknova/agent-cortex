@@ -40,6 +40,7 @@ type HarnessesConfig struct {
 type PipelineConfig struct {
 	Schedule            string  `toml:"schedule" json:"schedule"`
 	StagingTTLHours     int     `toml:"staging_ttl_hours" json:"staging_ttl_hours"`
+	PurgeOnlyProcessed  bool    `toml:"purge_only_processed" json:"purge_only_processed"`
 	WorkerProvider      string  `toml:"worker_provider" json:"worker_provider"`
 	WorkerModel         string  `toml:"worker_model" json:"worker_model"`
 	WorkerAPIKeyEnv     string  `toml:"worker_api_key_env" json:"worker_api_key_env"`
@@ -93,6 +94,7 @@ func DefaultConfig() *Config {
 		Pipeline: PipelineConfig{
 			Schedule:            "0 */6 * * *",
 			StagingTTLHours:     72,
+			PurgeOnlyProcessed:  false,
 			WorkerProvider:      "gemini",
 			WorkerModel:         "gemini-2.5-flash",
 			WorkerAPIKeyEnv:     "CORTEX_LLM_KEY",
@@ -377,8 +379,8 @@ func (c *Config) Validate() error {
 	if err := ValidateCron(c.Pipeline.Schedule); err != nil {
 		errs = append(errs, fmt.Sprintf("pipeline.schedule invalid: %v", err))
 	}
-	if !slices.Contains([]string{"auto", "systemd", "cron"}, c.Pipeline.SchedulerBackend) {
-		errs = append(errs, fmt.Sprintf("pipeline.scheduler_backend must be one of auto, systemd, cron (got %q)", c.Pipeline.SchedulerBackend))
+	if !slices.Contains([]string{"auto", "systemd", "cron", "launchd"}, c.Pipeline.SchedulerBackend) {
+		errs = append(errs, fmt.Sprintf("pipeline.scheduler_backend must be one of auto, systemd, cron, launchd (got %q)", c.Pipeline.SchedulerBackend))
 	}
 	if !slices.Contains([]string{"os_keyring", "passphrase"}, c.Secrets.UnlockMethod) {
 		errs = append(errs, fmt.Sprintf("secrets.unlock_method must be one of os_keyring, passphrase (got %q)", c.Secrets.UnlockMethod))

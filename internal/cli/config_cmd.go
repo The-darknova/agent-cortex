@@ -35,6 +35,7 @@ func newConfigCmd(app *App) *cobra.Command {
 					"harnesses.auto_ingest=%t\n"+
 					"pipeline.schedule=%q\n"+
 					"pipeline.staging_ttl_hours=%d\n"+
+					"pipeline.purge_only_processed=%t\n"+
 					"pipeline.worker_provider=%s\n"+
 					"pipeline.worker_model=%s\n"+
 					"pipeline.worker_api_key_env=%s\n"+
@@ -54,6 +55,7 @@ func newConfigCmd(app *App) *cobra.Command {
 				c.Harnesses.AutoIngest,
 				c.Pipeline.Schedule,
 				c.Pipeline.StagingTTLHours,
+				c.Pipeline.PurgeOnlyProcessed,
 				c.Pipeline.WorkerProvider,
 				c.Pipeline.WorkerModel,
 				c.Pipeline.WorkerAPIKeyEnv,

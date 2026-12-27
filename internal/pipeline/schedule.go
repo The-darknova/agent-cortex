@@ -3,18 +3,24 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 )
 
-const cronTag = "# agent-cortex-digest"
+const (
+	cronTag      = "# agent-cortex-digest"
+	launchdLabel = "com.agent-cortex.digest"
+)
 
 // CmdRunner abstracts external command execution for schedule backends.
 type CmdRunner interface {
@@ -52,7 +58,7 @@ type SchedulerBackend interface {
 	Status(ctx context.Context) (*ScheduleStatus, error)
 }
 
-// ResolveSchedulerBackend selects systemd or cron based on config ("auto", "systemd", "cron").
+// ResolveSchedulerBackend selects systemd, cron, or launchd based on config ("auto", "systemd", "cron", "launchd").
 func ResolveSchedulerBackend(ctx context.Context, mode string, runner CmdRunner, homeDir string) (SchedulerBackend, error) {
 	if runner == nil {
 		runner = ExecCmdRunner{}
@@ -70,7 +76,12 @@ func ResolveSchedulerBackend(ctx context.Context, mode string, runner CmdRunner,
 		return &SystemdBackend{Runner: runner, HomeDir: homeDir}, nil
 	case "cron":
 		return &CronBackend{Runner: runner}, nil
+	case "launchd":
+		return &LaunchdBackend{Runner: runner, HomeDir: homeDir}, nil
 	case "auto", "":
+		if runtime.GOOS == "darwin" {
+			return &LaunchdBackend{Runner: runner, HomeDir: homeDir}, nil
+		}
 		out, _, err := runner.Run(ctx, "", "systemctl", "--user", "is-system-running")
 		state := strings.TrimSpace(out)
 		if err == nil || state == "running" || state == "degraded" || state == "starting" {
@@ -323,10 +334,342 @@ func formatCmdErr(op string, err error, stderr string) error {
 	if errors.Is(err, exec.ErrNotFound) && strings.Contains(op, "crontab") {
 		return fmt.Errorf("%s: crontab binary not found in PATH (install cron/cronie or configure pipeline.scheduler_backend = \"systemd\")", op)
 	}
+	if errors.Is(err, exec.ErrNotFound) && strings.Contains(op, "launchctl") {
+		return fmt.Errorf("%s: launchctl binary not found in PATH", op)
+	}
 	if trimmed != "" {
 		return fmt.Errorf("%s: %v (%s)", op, err, trimmed)
 	}
 	return fmt.Errorf("%s: %v", op, err)
+}
+
+// LaunchdCalendarInterval represents a single macOS launchd StartCalendarInterval dictionary.
+type LaunchdCalendarInterval struct {
+	Minute  *int
+	Hour    *int
+	Day     *int
+	Month   *int
+	Weekday *int
+}
+
+// CronToLaunchdCalendarIntervals converts a 5-field cron expression into launchd
+// StartCalendarInterval entries, preserving Vixie OR semantics when both DOM and DOW are set.
+func CronToLaunchdCalendarIntervals(expr string) ([]LaunchdCalendarInterval, error) {
+	if err := config.ValidateCron(expr); err != nil {
+		return nil, err
+	}
+	f := strings.Fields(strings.TrimSpace(expr))
+	mins, minWild, err := expandCronValues(f[0], 0, 59, false)
+	if err != nil {
+		return nil, fmt.Errorf("minute: %w", err)
+	}
+	hours, hourWild, err := expandCronValues(f[1], 0, 23, false)
+	if err != nil {
+		return nil, fmt.Errorf("hour: %w", err)
+	}
+	doms, domWild, err := expandCronValues(f[2], 1, 31, false)
+	if err != nil {
+		return nil, fmt.Errorf("day-of-month: %w", err)
+	}
+	mons, monWild, err := expandCronValues(f[3], 1, 12, false)
+	if err != nil {
+		return nil, fmt.Errorf("month: %w", err)
+	}
+	dows, dowWild, err := expandCronValues(f[4], 0, 7, true)
+	if err != nil {
+		return nil, fmt.Errorf("day-of-week: %w", err)
+	}
+
+	optVals := func(vals []int, wild bool) []*int {
+		if wild {
+			return []*int{nil}
+		}
+		out := make([]*int, 0, len(vals))
+		for _, v := range vals {
+			cv := v
+			out = append(out, &cv)
+		}
+		return out
+	}
+
+	minOpts := optVals(mins, minWild)
+	hourOpts := optVals(hours, hourWild)
+	monOpts := optVals(mons, monWild)
+	domOpts := optVals(doms, domWild)
+	dowOpts := optVals(dows, dowWild)
+
+	const maxIntervals = 1000
+	var out []LaunchdCalendarInterval
+	appendProduct := func(dayList, wkList []*int) error {
+		for _, mo := range monOpts {
+			for _, d := range dayList {
+				for _, w := range wkList {
+					for _, h := range hourOpts {
+						for _, m := range minOpts {
+							if len(out) >= maxIntervals {
+								return fmt.Errorf("cron expression expands to more than %d launchd calendar intervals", maxIntervals)
+							}
+							out = append(out, LaunchdCalendarInterval{
+								Minute:  m,
+								Hour:    h,
+								Day:     d,
+								Month:   mo,
+								Weekday: w,
+							})
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	if !domWild && !dowWild {
+		if err := appendProduct(domOpts, []*int{nil}); err != nil {
+			return nil, err
+		}
+		if err := appendProduct([]*int{nil}, dowOpts); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := appendProduct(domOpts, dowOpts); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func expandCronValues(field string, minVal, maxVal int, isDOW bool) ([]int, bool, error) {
+	if field == "*" {
+		return nil, true, nil
+	}
+	seen := make(map[int]struct{})
+	add := func(v int) {
+		if isDOW && v == 7 {
+			v = 0
+		}
+		seen[v] = struct{}{}
+	}
+	for _, part := range strings.Split(field, ",") {
+		if strings.Contains(part, "/") {
+			halves := strings.SplitN(part, "/", 2)
+			step, err := strconv.Atoi(halves[1])
+			if err != nil || step < 1 {
+				return nil, false, fmt.Errorf("invalid step %q", part)
+			}
+			start, end := minVal, maxVal
+			if isDOW && halves[0] == "*" {
+				end = 6
+			}
+			if halves[0] != "*" {
+				if strings.Contains(halves[0], "-") {
+					start, end, err = parseNumericRange(halves[0], minVal, maxVal)
+					if err != nil {
+						return nil, false, err
+					}
+				} else {
+					start, err = strconv.Atoi(halves[0])
+					if err != nil || start < minVal || start > maxVal {
+						return nil, false, fmt.Errorf("invalid step start %q", part)
+					}
+					if isDOW && start == 0 {
+						end = 6
+					}
+				}
+			}
+			for v := start; v <= end; v += step {
+				add(v)
+			}
+			continue
+		}
+		if strings.Contains(part, "-") {
+			start, end, err := parseNumericRange(part, minVal, maxVal)
+			if err != nil {
+				return nil, false, err
+			}
+			for v := start; v <= end; v++ {
+				add(v)
+			}
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < minVal || n > maxVal {
+			return nil, false, fmt.Errorf("invalid value %q", part)
+		}
+		add(n)
+	}
+	vals := make([]int, 0, len(seen))
+	for v := range seen {
+		vals = append(vals, v)
+	}
+	sort.Ints(vals)
+	return vals, false, nil
+}
+
+// LaunchdBackend manages macOS LaunchAgent plists for periodic digest runs.
+type LaunchdBackend struct {
+	Runner  CmdRunner
+	HomeDir string
+}
+
+func (b *LaunchdBackend) Name() string { return "launchd" }
+
+func (b *LaunchdBackend) plistPath() string {
+	return filepath.Join(b.HomeDir, "Library", "LaunchAgents", launchdLabel+".plist")
+}
+
+func (b *LaunchdBackend) logPath() string {
+	return filepath.Join(b.HomeDir, "Library", "Logs", "agent-cortex-digest.log")
+}
+
+func xmlEscape(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+func formatLaunchdPlist(execPath, configPath, logPath string, intervals []LaunchdCalendarInterval) string {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
+	b.WriteString(`<plist version="1.0">` + "\n<dict>\n")
+	b.WriteString("  <key>Label</key>\n  <string>" + xmlEscape(launchdLabel) + "</string>\n")
+	b.WriteString("  <key>ProgramArguments</key>\n  <array>\n")
+	for _, arg := range []string{execPath, "--config", configPath, "digest", "--now"} {
+		b.WriteString("    <string>" + xmlEscape(arg) + "</string>\n")
+	}
+	b.WriteString("  </array>\n")
+
+	writeDict := func(iv LaunchdCalendarInterval, indent string) {
+		if iv.Minute == nil && iv.Hour == nil && iv.Day == nil && iv.Month == nil && iv.Weekday == nil {
+			b.WriteString(indent + "<dict/>\n")
+			return
+		}
+		b.WriteString(indent + "<dict>\n")
+		if iv.Month != nil {
+			fmt.Fprintf(&b, "%s  <key>Month</key><integer>%d</integer>\n", indent, *iv.Month)
+		}
+		if iv.Day != nil {
+			fmt.Fprintf(&b, "%s  <key>Day</key><integer>%d</integer>\n", indent, *iv.Day)
+		}
+		if iv.Weekday != nil {
+			fmt.Fprintf(&b, "%s  <key>Weekday</key><integer>%d</integer>\n", indent, *iv.Weekday)
+		}
+		if iv.Hour != nil {
+			fmt.Fprintf(&b, "%s  <key>Hour</key><integer>%d</integer>\n", indent, *iv.Hour)
+		}
+		if iv.Minute != nil {
+			fmt.Fprintf(&b, "%s  <key>Minute</key><integer>%d</integer>\n", indent, *iv.Minute)
+		}
+		b.WriteString(indent + "</dict>\n")
+	}
+
+	b.WriteString("  <key>StartCalendarInterval</key>\n")
+	if len(intervals) == 1 {
+		writeDict(intervals[0], "  ")
+	} else {
+		b.WriteString("  <array>\n")
+		for _, iv := range intervals {
+			writeDict(iv, "    ")
+		}
+		b.WriteString("  </array>\n")
+	}
+
+	b.WriteString("  <key>StandardOutPath</key>\n  <string>" + xmlEscape(logPath) + "</string>\n")
+	b.WriteString("  <key>StandardErrorPath</key>\n  <string>" + xmlEscape(logPath) + "</string>\n")
+	b.WriteString("</dict>\n</plist>\n")
+	return b.String()
+}
+
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+func (b *LaunchdBackend) Install(ctx context.Context, schedule, execPath, configPath string) error {
+	intervals, err := CronToLaunchdCalendarIntervals(schedule)
+	if err != nil {
+		return fmt.Errorf("invalid launchd schedule %q: %w", schedule, err)
+	}
+	plistPath := b.plistPath()
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o700); err != nil {
+		return fmt.Errorf("create LaunchAgents dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(b.logPath()), 0o700); err != nil {
+		return fmt.Errorf("create launchd log dir: %w", err)
+	}
+
+	prev, prevErr := os.ReadFile(plistPath)
+	hadPrev := prevErr == nil
+	content := formatLaunchdPlist(execPath, configPath, b.logPath(), intervals)
+	if err := writeFileAtomicMode(plistPath, []byte(content), 0o600); err != nil {
+		return fmt.Errorf("write launchd plist: %w", err)
+	}
+
+	_, _, _ = b.Runner.Run(ctx, "", "launchctl", "unload", plistPath)
+	if _, stderr, err := b.Runner.Run(ctx, "", "launchctl", "load", "-w", plistPath); err != nil {
+		if hadPrev {
+			_ = writeFileAtomicMode(plistPath, prev, 0o600)
+		} else {
+			_ = os.Remove(plistPath)
+		}
+		return formatCmdErr("launchctl load", err, stderr)
+	}
+	return nil
+}
+
+func (b *LaunchdBackend) Uninstall(ctx context.Context) error {
+	plistPath := b.plistPath()
+	_, _, _ = b.Runner.Run(ctx, "", "launchctl", "unload", "-w", plistPath)
+	if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove launchd plist: %w", err)
+	}
+	return nil
+}
+
+func (b *LaunchdBackend) Status(ctx context.Context) (*ScheduleStatus, error) {
+	plistPath := b.plistPath()
+	if _, err := os.Stat(plistPath); errors.Is(err, os.ErrNotExist) {
+		return &ScheduleStatus{Backend: "launchd", Installed: false, Active: false}, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("stat launchd plist: %w", err)
+	}
+	_, _, err := b.Runner.Run(ctx, "", "launchctl", "list", launchdLabel)
+	return &ScheduleStatus{
+		Backend:   "launchd",
+		Installed: true,
+		Active:    err == nil,
+		Detail:    plistPath,
+	}, nil
 }
 
 // CronToOnCalendar converts a 5-field cron string into its primary systemd OnCalendar specification.
