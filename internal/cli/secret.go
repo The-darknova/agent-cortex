@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/execproxy"
 	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/The-darknova/agent-cortex/internal/vault"
@@ -349,8 +351,126 @@ func newSecretCmd(app *App) *cobra.Command {
 		},
 	}
 
-	parent.AddCommand(setCmd, importCmd, listCmd, deleteCmd)
+	var rotateStdin bool
+	rotateCmd := &cobra.Command{
+		Use:     "rotate-passphrase",
+		Aliases: []string{"passwd"},
+		Short:   "Atomically re-encrypt vault.enc with a new passphrase",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return NewExitError(2, "secret rotate-passphrase takes no positional arguments; never pass passphrases as CLI arguments")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			if _, err := os.Stat(vaultPath); errors.Is(err, os.ErrNotExist) {
+				return WrapExitError(1, fmt.Errorf("vault not found at %s", vaultPath))
+			} else if err != nil {
+				return WrapExitError(1, fmt.Errorf("stat vault %q: %w", vaultPath, err))
+			}
+
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+				WarnWriter:       app.Stderr,
+			})
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return WrapExitError(1, fmt.Errorf("vault not found at %s", vaultPath))
+				}
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
+
+			var newPW []byte
+			if rotateStdin {
+				raw, err := io.ReadAll(app.Stdin)
+				if err != nil {
+					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
+				}
+				trimmed := bytes.TrimRight(raw, "\r\n")
+				newPW = append([]byte(nil), trimmed...)
+				clear(raw)
+				if len(newPW) == 0 {
+					return NewExitError(2, "new passphrase must not be empty")
+				}
+			} else {
+				newPW, err = vault.ResolveNewPassphrase(app.tty())
+				if err != nil {
+					return mapVaultOpenErr(err)
+				}
+			}
+			defer clear(newPW)
+
+			if err := v.RotatePassphrase(newPW); err != nil {
+				return WrapExitError(1, err)
+			}
+
+			keyringUpdated := false
+			keyringWarning := ""
+			if app.Cfg.Secrets.UnlockMethod == "os_keyring" {
+				if kerr := app.keyring().Set(vault.KeyringService, vault.KeyringAccount, string(newPW)); kerr != nil {
+					keyringWarning = fmt.Sprintf("vault rotated on disk, but failed to update OS keyring: %v", kerr)
+					if !app.JSONMode {
+						_, _ = fmt.Fprintf(app.Stderr, "warning: %s\n", keyringWarning)
+					}
+				} else {
+					keyringUpdated = true
+				}
+			}
+
+			syncNotice := ""
+			if isRemoteSyncConfigured(app.Cfg.Sync) {
+				syncNotice = "remote sync is configured; re-push remote snapshots (cortex sync push) and update the shared passphrase on other synced devices"
+				if !app.JSONMode {
+					_, _ = fmt.Fprintf(app.Stderr, "note: %s\n", syncNotice)
+				}
+			}
+
+			active := v.ActiveCount()
+			if app.JSONMode {
+				out := map[string]any{
+					"status":          "ok",
+					"rotated":         true,
+					"secrets":         active,
+					"keyring_updated": keyringUpdated,
+				}
+				if keyringWarning != "" {
+					out["keyring_warning"] = keyringWarning
+				}
+				if syncNotice != "" {
+					out["sync_notice"] = syncNotice
+				}
+				return WriteJSON(app.Stdout, out)
+			}
+			_, err = fmt.Fprintf(app.Stdout, "status=ok rotated=true secrets=%d keyring_updated=%t\n", active, keyringUpdated)
+			return err
+		},
+	}
+	rotateCmd.Flags().BoolVar(&rotateStdin, "stdin", false, "Read new passphrase from stdin")
+
+	parent.AddCommand(setCmd, importCmd, listCmd, deleteCmd, rotateCmd)
 	return parent
+}
+
+func isRemoteSyncConfigured(cfg config.SyncConfig) bool {
+	switch cfg.Backend {
+	case "ssh":
+		return strings.TrimSpace(cfg.SSHHost) != ""
+	case "s3":
+		return strings.TrimSpace(cfg.S3Bucket) != ""
+	case "turso":
+		return strings.TrimSpace(cfg.TursoURL) != ""
+	default:
+		return false
+	}
 }
 
 func resolveAllowBinFlags(app *App, rawBins []string) ([]string, error) {

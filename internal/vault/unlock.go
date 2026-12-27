@@ -143,6 +143,31 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 	return p, true, nil
 }
 
+// ResolveNewPassphrase prompts twice via /dev/tty (with confirmation) for a new vault passphrase.
+func ResolveNewPassphrase(tty TTYPrompt) ([]byte, error) {
+	if tty == nil {
+		return nil, ErrNoPassphrase
+	}
+	p1, perr := tty.ReadPassphrase("New shared vault passphrase: ")
+	if perr != nil || len(p1) == 0 {
+		clear(p1)
+		return nil, ErrNoPassphrase
+	}
+	p2, cerr := tty.ReadPassphrase("Confirm shared vault passphrase: ")
+	if cerr != nil || len(p2) == 0 {
+		clear(p1)
+		clear(p2)
+		return nil, ErrNoPassphrase
+	}
+	match := bytes.Equal(p1, p2)
+	clear(p2)
+	if !match {
+		clear(p1)
+		return nil, fmt.Errorf("%w: passphrases do not match", ErrAuthDenied)
+	}
+	return p1, nil
+}
+
 // ResolvePassphraseSilent resolves a passphrase from CORTEX_PASSPHRASE or OS Keyring only,
 // never opening /dev/tty.
 func ResolvePassphraseSilent(unlockMethod string, kr Keyring) ([]byte, error) {

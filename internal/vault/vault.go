@@ -265,8 +265,46 @@ func (v *Vault) Delete(key string) error {
 	return nil
 }
 
+// ActiveCount returns the number of non-deleted secret entries in the vault.
+func (v *Vault) ActiveCount() int {
+	if v == nil || v.payload == nil {
+		return 0
+	}
+	count := 0
+	for _, e := range v.payload.Entries {
+		if e.DeletedAt == "" {
+			count++
+		}
+	}
+	return count
+}
+
 // Save encrypts the vault payload and writes it atomically with 0600 permissions.
 func (v *Vault) Save() error {
+	return v.saveWithPassphrase(v.passphrase)
+}
+
+// RotatePassphrase atomically re-encrypts vault.enc with newPassphrase (generating a
+// fresh Argon2id salt and AES-256-GCM nonce) while preserving all entries and tombstones.
+// On success, the previous in-memory passphrase buffer is zeroed.
+func (v *Vault) RotatePassphrase(newPassphrase []byte) error {
+	if v == nil || v.payload == nil {
+		return errors.New("vault is not open")
+	}
+	if len(newPassphrase) == 0 {
+		return errors.New("new passphrase must not be empty")
+	}
+	nextPW := append([]byte(nil), newPassphrase...)
+	if err := v.saveWithPassphrase(nextPW); err != nil {
+		clear(nextPW)
+		return err
+	}
+	clear(v.passphrase)
+	v.passphrase = nextPW
+	return nil
+}
+
+func (v *Vault) saveWithPassphrase(pw []byte) error {
 	dir := filepath.Dir(v.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create vault dir %q: %w", dir, err)
@@ -281,7 +319,7 @@ func (v *Vault) Save() error {
 	}
 	defer clear(plaintext)
 
-	ciphertext, err := EnvelopeEncrypt(plaintext, v.passphrase)
+	ciphertext, err := EnvelopeEncrypt(plaintext, pw)
 	if err != nil {
 		return err
 	}
