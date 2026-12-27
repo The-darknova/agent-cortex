@@ -24,4 +24,4 @@ AI coding agents operating across multiple harnesses (`claude-code`, `gemini-cli
 
 - **Positive**: Produces a single portable static binary with zero runtime dependencies, keeps agent token budgets minimal (`skills/SKILL.md` and `cortex index` stay under 200 tokens), prevents accidental secret leakage across common encodings, and merges offline multi-PC changes deterministically.
 - **Tradeoffs**: Pure-Go protocol clients (SSH/SFTP, S3 SigV4, Turso Hrana) and manual SQLite schema migrations carry more maintenance responsibility than SDK-backed or CGO libraries, and `modernc.org/sqlite` trades a small binary size increase (~14 MB static) for CGO-free cross-compilation.
-- **Follow-up**: Keep `docs/SPEC.md` and `doc/{architecture,security,sync}.md` synchronized as new harness integrations or sync backends are added; add new ADRs under `docs/adr/` for breaking format or security-model changes.
+- **Follow-up**: Keep `docs/SPEC.md` and `docs/{architecture,security,sync}.md` synchronized as new harness integrations or sync backends are added; add new ADRs under `docs/adr/` for breaking format or security-model changes.

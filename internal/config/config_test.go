@@ -163,7 +163,7 @@ func TestValidationRules(t *testing.T) {
 		{"max_chunks 0", func(c *Config) { c.Pipeline.MaxChunksPerDigest = 0 }, "max_chunks_per_digest"},
 		{"bad cron 4 fields", func(c *Config) { c.Pipeline.Schedule = "* * * *" }, "schedule"},
 		{"bad cron minute", func(c *Config) { c.Pipeline.Schedule = "60 * * * *" }, "schedule"},
-		{"bad scheduler_backend", func(c *Config) { c.Pipeline.SchedulerBackend = "launchd" }, "scheduler_backend"},
+		{"bad scheduler_backend", func(c *Config) { c.Pipeline.SchedulerBackend = "taskschd" }, "scheduler_backend"},
 		{"bad unlock_method", func(c *Config) { c.Secrets.UnlockMethod = "magic" }, "unlock_method"},
 		{"empty scrub_encodings", func(c *Config) { c.Secrets.ScrubEncodings = nil }, "scrub_encodings"},
 		{"invalid scrub_encoding", func(c *Config) { c.Secrets.ScrubEncodings = []string{"rot13"} }, "scrub_encodings"},

@@ -19,7 +19,7 @@
 - [x] Deterministic row-level LWW merge with `deleted_at` tombstones, 5-step FK-safe apply, and ciphertext-only `vault.enc` sync (`06c3be4`)
 
 ## Phase 5: Universal Skill, Harness Integration & Hardening
-- [x] `skills/SKILL.md` (<200 tokens), post-turn harness hooks (`claude-code`, `gemini-cli`, `codex`, `generic`), `doc/{architecture,security,sync}.md`, and `README.md` (`023d71c`)
+- [x] `skills/SKILL.md` (<200 tokens), post-turn harness hooks (`claude-code`, `gemini-cli`, `codex`, `generic`), `docs/{architecture,security,sync}.md`, and `README.md` (`023d71c`)
 - [x] Independent Gate 1 and Gate 2 verification (`go test -race`, `CGO_ENABLED=0`, static binary build) (`023d71c`)
 
 ## Phase 6: Standard Agent Scaffolding, Specs & Tooling

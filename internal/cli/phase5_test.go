@@ -34,9 +34,9 @@ func TestPhase5SkillTokenCapAndDocsHygiene(t *testing.T) {
 	docFiles := []string{
 		skillPath,
 		filepath.Join(repoRoot, "README.md"),
-		filepath.Join(repoRoot, "doc", "architecture.md"),
-		filepath.Join(repoRoot, "doc", "security.md"),
-		filepath.Join(repoRoot, "doc", "sync.md"),
+		filepath.Join(repoRoot, "docs", "architecture.md"),
+		filepath.Join(repoRoot, "docs", "security.md"),
+		filepath.Join(repoRoot, "docs", "sync.md"),
 	}
 	for _, p := range docFiles {
 		b, err := os.ReadFile(p)

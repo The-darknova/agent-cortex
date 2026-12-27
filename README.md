@@ -96,12 +96,12 @@ CI/release workflows and package recipes live under `.github/workflows/` (`ci.ym
 
 ## Documentation
 
-Engineering specs, roadmap, and ADRs live under `docs/`, while concise user-facing reference docs live under `doc/`:
+Engineering specs, roadmap, ADRs, and reference docs live under `docs/`:
 
 - [Agent Instructions](AGENTS.md)
-- [Engineering Specification](docs/SPEC.md) (`docs/`)
-- [Roadmap](docs/ROADMAP.md) (`docs/`)
-- [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md) (`docs/`)
-- [Architecture](doc/architecture.md) (`doc/`)
-- [Security Model](doc/security.md) (`doc/`)
-- [Multi-PC Sync](doc/sync.md) (`doc/`)
+- [Engineering Specification](docs/SPEC.md)
+- [Roadmap](docs/ROADMAP.md)
+- [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
+- [Architecture](docs/architecture.md)
+- [Security Model](docs/security.md)
+- [Multi-PC Sync](docs/sync.md)

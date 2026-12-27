@@ -491,11 +491,39 @@ func (s *StagingStore) MarkChunksProcessed(ctx context.Context, ids []string) er
 // PurgeExpiredChunks deletes chunks older than cutoffUTC along with their chunks_fts rows
 // and any sessions left with zero remaining chunks.
 func (s *StagingStore) PurgeExpiredChunks(ctx context.Context, cutoffUTC string) (int, error) {
+	return s.PurgeExpiredChunksWithOptions(ctx, cutoffUTC, false)
+}
+
+// PurgeExpiredChunksWithOptions deletes chunks older than cutoffUTC. When onlyProcessed
+// is true, unprocessed chunks are preserved even past the TTL cutoff.
+func (s *StagingStore) PurgeExpiredChunksWithOptions(ctx context.Context, cutoffUTC string, onlyProcessed bool) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if onlyProcessed {
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM chunks_fts
+WHERE chunk_id IN (SELECT id FROM chunks WHERE created_at < ? AND processed = 1)`, cutoffUTC); err != nil {
+			return 0, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE created_at < ? AND processed = 1`, cutoffUTC)
+		if err != nil {
+			return 0, err
+		}
+		deleted, _ := res.RowsAffected()
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM sessions
+WHERE id NOT IN (SELECT DISTINCT session_id FROM chunks)`); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return int(deleted), nil
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM chunks_fts

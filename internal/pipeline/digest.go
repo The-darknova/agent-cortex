@@ -177,7 +177,7 @@ func runStage4Cleanup(ctx context.Context, cfg *config.Config, cs *store.CortexS
 		}
 	}
 	cutoff := time.Now().UTC().Add(-time.Duration(cfg.Pipeline.StagingTTLHours) * time.Hour).Format(store.TimestampFormat)
-	purged, err := ss.PurgeExpiredChunks(ctx, cutoff)
+	purged, err := ss.PurgeExpiredChunksWithOptions(ctx, cutoff, cfg.Pipeline.PurgeOnlyProcessed)
 	if err != nil {
 		return 0, fmt.Errorf("stage 4 ttl purge: %w", err)
 	}

@@ -91,8 +91,8 @@ func NewRootCmd(app *App) *cobra.Command {
 			if cmd.Flags().Changed("compact") && cmd.Flags().Changed("json") {
 				return NewExitError(2, "--compact and --json are mutually exclusive")
 			}
-			// init handles creating a missing config file itself; all other commands load config here.
-			if cmd.Name() == "init" {
+			// init handles creating a missing config file itself; doctor reports config errors as diagnostics.
+			if cmd.Name() == "init" || cmd.Name() == "doctor" {
 				return app.ResolveModeWithoutRequiredConfig(cmd)
 			}
 			return app.LoadConfig(cmd)
@@ -130,7 +130,7 @@ func NewRootCmd(app *App) *cobra.Command {
 }
 
 // ResolveModeWithoutRequiredConfig resolves config path and output mode when config.toml
-// may not exist yet (used by `cortex init`).
+// may be missing or invalid (used by `cortex init` and `cortex doctor`).
 func (a *App) ResolveModeWithoutRequiredConfig(cmd *cobra.Command) error {
 	p, exp, err := config.ResolveConfigPath(a.ConfigFlag)
 	if err != nil {
