@@ -763,3 +763,27 @@ func TestSSHEncryptedKeyPassphraseAndTursoReadOnlyStatusAndUpserts(t *testing.T)
 	}
 	tursoMem.mu.Unlock()
 }
+
+func TestTursoRejectsNonLoopbackHTTPWithBearerToken(t *testing.T) {
+	t.Setenv("CORTEX_TURSO_TOKEN", "secret-turso-token")
+
+	cfgRemote := config.DefaultConfig().Sync
+	cfgRemote.Backend = "turso"
+	cfgRemote.TursoURL = "http://db.example.com:8080"
+	cfgRemote.TursoAuthTokenEnv = "CORTEX_TURSO_TOKEN"
+	if _, _, err := NewTursoBackend(cfgRemote, nil).endpoint(); err == nil || !strings.Contains(err.Error(), "plaintext HTTP") {
+		t.Fatalf("expected plaintext HTTP rejection for non-loopback host, got %v", err)
+	}
+
+	cfgLoopback := cfgRemote
+	cfgLoopback.TursoURL = "http://127.0.0.1:8080"
+	if _, _, err := NewTursoBackend(cfgLoopback, nil).endpoint(); err != nil {
+		t.Fatalf("expected loopback HTTP to remain allowed, got %v", err)
+	}
+
+	cfgLocalhost := cfgRemote
+	cfgLocalhost.TursoURL = "http://localhost:8080"
+	if _, _, err := NewTursoBackend(cfgLocalhost, nil).endpoint(); err != nil {
+		t.Fatalf("expected localhost HTTP to remain allowed, got %v", err)
+	}
+}

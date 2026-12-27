@@ -14,6 +14,7 @@ func newEntityCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "entity",
 		Short: "Manage curated entities and aliases",
+		RunE:  parentSubcommandRunE,
 	}
 
 	getCmd := &cobra.Command{

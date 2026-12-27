@@ -12,6 +12,7 @@ func newConfigCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "config",
 		Short: "Inspect and validate cortex configuration",
+		RunE:  parentSubcommandRunE,
 	}
 
 	showCmd := &cobra.Command{

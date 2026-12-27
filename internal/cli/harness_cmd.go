@@ -20,6 +20,7 @@ func newHarnessCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "harness",
 		Short: "Inspect and install post-turn ingestion hooks for AI coding harnesses",
+		RunE:  parentSubcommandRunE,
 	}
 
 	listCmd := &cobra.Command{

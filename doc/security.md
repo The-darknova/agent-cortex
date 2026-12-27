@@ -10,7 +10,7 @@
   - Bytes `38..49`: 12-byte AES-256-GCM nonce
   - Bytes `50..end`: AES-256-GCM ciphertext + tag authenticated with 38-byte AAD (`magic || salt`)
 - **KDF**: Argon2id (`time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32`).
-- **Atomic File Writes & Memory Hygiene**: Writes use temporary `0600` files with `Sync()` and `Rename()`. Sensitive plaintext buffers and passphrases are zeroed via `clear(...)` on `Vault.Close()`.
+- **Atomic File Writes & Memory Hygiene**: Writes use temporary `0600` files with `Sync()` and `Rename()`, and `Vault.Open()` warns when `vault.enc` has group/other permission bits set (`mode & 0o077 != 0`). Mutable byte buffers (`passphrase`, decrypted/marshaled JSON `[]byte`, and `execproxy` scrub byte slices) are zeroed via `clear(...)` on close/return; note that Go `string` values in `VaultEntry` are immutable on the GC heap until reclaimed by the runtime.
 - **No Plaintext Export**: The `cortex secret` command group exposes only `set`, `import`, `list` (metadata only), and `delete` (tombstone). Positional secret arguments are rejected with exit code `2`.
 
 ## Passphrase Resolution Order
@@ -22,6 +22,6 @@
 
 ## Execution Broker (`cortex exec`)
 
-- **Canonical `allowed_bins` Enforcement**: Resolves target commands via `exec.LookPath` + `filepath.EvalSymlinks`. Bare binary allowlist entries (e.g. `curl`) require the executed command to resolve via `PATH` to the identical canonical file, blocking `./curl` or `/tmp/curl` spoofing with exit code `3`.
+- **Canonical `allowed_bins` Enforcement**: `cortex secret set` and `cortex secret import` pin `--allow-bin` entries to canonical symlink-resolved absolute paths (warning if resolved outside trusted system directories `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). At execution time, `cortex exec` resolves target commands via `exec.LookPath` + `filepath.EvalSymlinks`; legacy bare binary allowlist entries resolve strictly within trusted system directories (never caller `PATH`), blocking `./curl`, `/tmp/curl`, and `PATH` hijacking with exit code `3`.
 - **Environment Scrubbing**: Strips `CORTEX_PASSPHRASE` and Cortex LLM/sync credential variables from the inherited child environment unless explicitly bound by `--env`.
 - **Streaming Multi-Encoding Output Scrubber**: Buffers up to `maxPatternLen - 1` trailing bytes across `Write()` calls and replaces every injected secret in `raw`, `base64` (`StdEncoding`, `RawStdEncoding`, `URLEncoding`, `RawURLEncoding`), `hex` (lower/upper), and `url` (`QueryEscape`, `PathEscape`, plus lowercase `%xx` variants) with `[REDACTED:<key>]`. `Flush()` is called unconditionally on both `stdout` and `stderr` before propagating the child process exit code.

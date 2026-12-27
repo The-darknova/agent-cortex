@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -84,16 +86,34 @@ func (b *TursoBackend) endpoint() (string, string, error) {
 	if strings.HasPrefix(raw, "libsql://") {
 		raw = "https://" + strings.TrimPrefix(raw, "libsql://")
 	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "", "", fmt.Errorf("invalid sync.turso_url %q", b.cfg.TursoURL)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", "", fmt.Errorf("unsupported sync.turso_url scheme %q", parsed.Scheme)
+	}
 	raw = strings.TrimRight(raw, "/") + "/v2/pipeline"
 
 	token := ""
 	if b.cfg.TursoAuthTokenEnv != "" {
 		token = strings.TrimSpace(os.Getenv(b.cfg.TursoAuthTokenEnv))
 	}
-	if token == "" && strings.HasPrefix(raw, "https://") {
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) && token != "" {
+		return "", "", fmt.Errorf("refusing to send Turso auth token over plaintext HTTP to %q (use https:// or libsql://)", parsed.Host)
+	}
+	if token == "" && parsed.Scheme == "https" {
 		return "", "", fmt.Errorf("missing Turso auth token in env %s", b.cfg.TursoAuthTokenEnv)
 	}
 	return raw, token, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (b *TursoBackend) execPipeline(ctx context.Context, stmts []hranaStmt) (*hranaPipelineResp, error) {
