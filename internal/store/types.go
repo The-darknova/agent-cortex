@@ -213,6 +213,7 @@ type SetEntityInput struct {
 	UnsetAttributes []string
 	Aliases         []string
 	RemoveAliases   []string
+	ForceAliases    bool
 	Confidence      *float64
 	Source          string
 }
@@ -233,13 +234,14 @@ type Rule struct {
 }
 
 type AddRuleInput struct {
-	Category   string
-	Title      string
-	Content    string
-	Scope      string
-	Confidence *float64
-	Source     string
-	Status     string
+	Category       string
+	Title          string
+	Content        string
+	Scope          string
+	Confidence     *float64
+	Source         string
+	Status         string
+	AllowDuplicate bool
 }
 
 type RecallResult struct {

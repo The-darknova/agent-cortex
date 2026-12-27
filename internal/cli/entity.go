@@ -51,6 +51,7 @@ func newEntityCmd(app *App) *cobra.Command {
 		setUnsetAttrs    []string
 		setAliases       []string
 		setRemoveAliases []string
+		setForce         bool
 	)
 	setCmd := &cobra.Command{
 		Use:   "set <name>",
@@ -84,6 +85,7 @@ func newEntityCmd(app *App) *cobra.Command {
 				UnsetAttributes: setUnsetAttrs,
 				Aliases:         setAliases,
 				RemoveAliases:   setRemoveAliases,
+				ForceAliases:    setForce,
 				Source:          "user_direct",
 			})
 			if err != nil {
@@ -102,6 +104,7 @@ func newEntityCmd(app *App) *cobra.Command {
 	setCmd.Flags().StringArrayVar(&setUnsetAttrs, "unset-attr", nil, "Remove an attribute by key")
 	setCmd.Flags().StringArrayVar(&setAliases, "alias", nil, "Alias for this entity")
 	setCmd.Flags().StringArrayVar(&setRemoveAliases, "remove-alias", nil, "Soft-delete an alias from this entity")
+	setCmd.Flags().BoolVar(&setForce, "force", false, "Allow reassigning an active alias from another entity")
 
 	var listType string
 	listCmd := &cobra.Command{

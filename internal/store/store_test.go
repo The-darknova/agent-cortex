@@ -345,6 +345,102 @@ func TestApplyMergedSnapshotMutualSwapAndRename(t *testing.T) {
 	}
 }
 
+func TestAliasGuardRuleAndIngestDedupeAndANSIStrip(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cs, err := OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	ss, err := OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// 1. Alias steal rejected (exact, ASCII case-variant, Unicode case-variant) unless ForceAliases is true.
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "jena", Type: "host", Aliases: []string{"10.45.0.21", "Prod-Box", "Ärger-Box"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"10.45.0.21"}}); err == nil || !strings.Contains(err.Error(), "already assigned") {
+		t.Fatalf("expected alias steal rejection, got %v", err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"prod-box"}}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected ASCII case-insensitive alias steal rejection, got %v", err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"ärger-box"}}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected Unicode case-insensitive alias steal rejection, got %v", err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"10.45.0.21", "prod-box"}, ForceAliases: true}); err != nil {
+		t.Fatalf("expected ForceAliases=true to succeed, got %v", err)
+	}
+	if owner, err := cs.GetEntity(ctx, "Prod-Box"); err != nil || owner.Entity.CanonicalName != "k3s-edge" {
+		t.Fatalf("expected Prod-Box to resolve to k3s-edge after forced case-variant reassignment, got (%+v, %v)", owner, err)
+	}
+	if jena, err := cs.GetEntity(ctx, "jena"); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, a := range jena.Aliases {
+			if strings.EqualFold(a, "Prod-Box") {
+				t.Fatalf("expected old case-variant alias Prod-Box removed from jena, got %+v", jena.Aliases)
+			}
+		}
+	}
+
+	// 2. Duplicate AddRule returns existing active rule unless AllowDuplicate is true.
+	r1, err := cs.AddRule(ctx, AddRuleInput{Category: "constraint", Title: "No em-dash", Content: "Use hyphen", Scope: "global", Status: "active"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := cs.AddRule(ctx, AddRuleInput{Category: "constraint", Title: "No em-dash", Content: "Use hyphen", Scope: "global", Status: "active"})
+	if err != nil || r2.ID != r1.ID {
+		t.Fatalf("expected idempotent rule ID %s, got (%+v, %v)", r1.ID, r2, err)
+	}
+	r3, err := cs.AddRule(ctx, AddRuleInput{Category: "constraint", Title: "No em-dash", Content: "Use hyphen", Scope: "global", Status: "active", AllowDuplicate: true})
+	if err != nil || r3.ID == r1.ID {
+		t.Fatalf("expected AllowDuplicate=true to insert new row, got (%+v, %v)", r3, err)
+	}
+
+	// 3. IngestChunks strips ANSI escapes (including CSI private-mode and ST-terminated OSC),
+	//    stays append-only by default (for Stage 1 digest dedup), supports deduplicate=true,
+	//    and deduplicates hits inside SearchLog.
+	if got := StripANSI("\x1b[?25lhello\x1b]0;title\x1b\\ world\x1b[?25h"); got != "hello world" {
+		t.Fatalf("StripANSI private/ST OSC failed: got %q", got)
+	}
+	first, err := ss.IngestChunks(ctx, "sess-hygiene", "claude-code", "/repo", []ChunkInput{
+		{Role: "tool", Content: "\x1b[31mERROR\x1b[0m: connect refused 10.45.0.21:5432"},
+	})
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first IngestChunks = (%+v, %v)", first, err)
+	}
+	if strings.Contains(first[0].Content, "\x1b") {
+		t.Fatalf("ANSI escape leaked into stored chunk: %q", first[0].Content)
+	}
+	skipped, err := ss.IngestChunksWithOptions(ctx, "sess-hygiene", "claude-code", "/repo", []ChunkInput{
+		{Role: "tool", Content: "\x1b[31mERROR\x1b[0m: connect refused 10.45.0.21:5432"},
+	}, true)
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("expected deduplicate=true to skip duplicate chunk, got (%+v, %v)", skipped, err)
+	}
+	appended, err := ss.IngestChunks(ctx, "sess-hygiene", "claude-code", "/repo", []ChunkInput{
+		{Role: "tool", Content: "ERROR: connect refused 10.45.0.21:5432"},
+	})
+	if err != nil || len(appended) != 1 {
+		t.Fatalf("expected default append-only ingest to insert, got (%+v, %v)", appended, err)
+	}
+
+	// Verify SearchLog deduplicates identical (session_id, content_hash) hits and emits clean text without ANSI escapes.
+	hits, err := ss.SearchLog(ctx, "refused", "claude-code", 5)
+	if err != nil || len(hits) != 1 || strings.Contains(hits[0].Snippet, "\x1b") {
+		t.Fatalf("SearchLog dedupe/ANSI check failed: (%+v, %v)", hits, err)
+	}
+	sliced, err := ss.SliceLog(ctx, first[0].ID, 0)
+	if err != nil || len(sliced) != 1 || strings.Contains(sliced[0].Content, "\x1b") {
+		t.Fatalf("SliceLog ANSI check failed: (%+v, %v)", sliced, err)
+	}
+}
+
 func TestRelationsCRUDAndTombstone(t *testing.T) {
 	ctx := context.Background()
 	cs, err := OpenCortex(t.TempDir())

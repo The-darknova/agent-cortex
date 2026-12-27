@@ -217,6 +217,52 @@ WHERE id = ?`,
 		if alias == "" {
 			continue
 		}
+		targetFold := strings.ToLower(alias)
+		type aliasMatch struct {
+			alias     string
+			ownerID   string
+			ownerName string
+		}
+		var matches []aliasMatch
+		arows, aerr := tx.QueryContext(ctx, `
+SELECT a.alias, e.id, e.canonical_name
+FROM entity_aliases a
+JOIN entities e ON e.id = a.entity_id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+		if aerr != nil {
+			return nil, fmt.Errorf("check existing alias %q: %w", alias, aerr)
+		}
+		for arows.Next() {
+			var ra, oid, oname string
+			if serr := arows.Scan(&ra, &oid, &oname); serr != nil {
+				_ = arows.Close()
+				return nil, fmt.Errorf("scan existing alias %q: %w", alias, serr)
+			}
+			if strings.ToLower(ra) == targetFold {
+				matches = append(matches, aliasMatch{alias: ra, ownerID: oid, ownerName: oname})
+			}
+		}
+		if rerr := arows.Err(); rerr != nil {
+			_ = arows.Close()
+			return nil, fmt.Errorf("iterate existing alias %q: %w", alias, rerr)
+		}
+		_ = arows.Close()
+
+		for _, m := range matches {
+			if m.ownerID != entityID && !in.ForceAliases {
+				return nil, fmt.Errorf("alias %q is already assigned to entity %q (pass --force to reassign)", alias, m.ownerName)
+			}
+		}
+		for _, m := range matches {
+			if m.alias != alias {
+				if _, err := tx.ExecContext(ctx, `
+UPDATE entity_aliases
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE alias = ?`, now, now, s.deviceID, m.alias); err != nil {
+					return nil, fmt.Errorf("soft-delete conflicting alias %q: %w", m.alias, err)
+				}
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO entity_aliases(alias, entity_id, updated_at, device_id, deleted_at)
 VALUES(?, ?, ?, ?, NULL)
@@ -711,6 +757,30 @@ func (s *CortexStore) AddRule(ctx context.Context, in AddRuleInput) (*Rule, erro
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if !in.AllowDuplicate && status == "active" && !IsInternalReviewCategory(category) {
+		var existing Rule
+		qerr := tx.QueryRowContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'active'
+  AND category = ?
+  AND scope = ?
+  AND LOWER(title) = LOWER(?)
+  AND content = ?
+ORDER BY created_at ASC
+LIMIT 1`, category, scope, title, content).Scan(
+			&existing.ID, &existing.Category, &existing.Title, &existing.Content, &existing.Scope,
+			&existing.Confidence, &existing.Source, &existing.Status, &existing.DeviceID, &existing.CreatedAt, &existing.UpdatedAt,
+		)
+		if qerr == nil {
+			return &existing, nil
+		}
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("check duplicate rule: %w", qerr)
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO rules(id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at)
