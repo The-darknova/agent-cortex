@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/zalando/go-keyring"
@@ -17,7 +18,9 @@ const (
 
 var (
 	// ErrAuthDenied indicates vault passphrase resolution or authentication failed (exit code 3).
-	ErrAuthDenied = errors.New("vault authentication denied: no passphrase available")
+	ErrAuthDenied = errors.New("vault authentication denied")
+	// ErrNoPassphrase indicates no passphrase was provided via env, keyring, or TTY.
+	ErrNoPassphrase = fmt.Errorf("%w: no passphrase available", ErrAuthDenied)
 )
 
 // Keyring abstracts OS secret storage for unit testing.
@@ -74,6 +77,7 @@ type PassphraseOptions struct {
 	AllowInteractive bool
 	Keyring          Keyring
 	TTY              TTYPrompt
+	WarnWriter       io.Writer
 }
 
 // DefaultPassphraseOptions returns production defaults for interactive CLI commands.
@@ -86,7 +90,7 @@ func DefaultPassphraseOptions(unlockMethod string) PassphraseOptions {
 	}
 }
 
-// ResolvePassphrase resolves the shared vault passphrase following SPEC.md §3.2 order:
+// ResolvePassphrase resolves the shared vault passphrase following docs/SPEC.md §3.3 order:
 // 1. CORTEX_PASSPHRASE env var
 // 2. If unlock_method == "os_keyring": OS Keyring (falling back to /dev/tty if missing/unavailable)
 // 3. If unlock_method == "passphrase": /dev/tty prompt
@@ -104,20 +108,20 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 	}
 
 	if !opts.AllowInteractive || opts.TTY == nil {
-		return nil, false, ErrAuthDenied
+		return nil, false, ErrNoPassphrase
 	}
 
 	if opts.Creating {
 		p1, perr := opts.TTY.ReadPassphrase("New shared vault passphrase: ")
 		if perr != nil || len(p1) == 0 {
 			clear(p1)
-			return nil, true, ErrAuthDenied
+			return nil, true, ErrNoPassphrase
 		}
 		p2, cerr := opts.TTY.ReadPassphrase("Confirm shared vault passphrase: ")
 		if cerr != nil {
 			clear(p1)
 			clear(p2)
-			return nil, true, ErrAuthDenied
+			return nil, true, ErrNoPassphrase
 		}
 		match := bytes.Equal(p1, p2)
 		clear(p2)
@@ -134,7 +138,7 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 	p, perr := opts.TTY.ReadPassphrase("Vault passphrase: ")
 	if perr != nil || len(p) == 0 {
 		clear(p)
-		return nil, true, ErrAuthDenied
+		return nil, true, ErrNoPassphrase
 	}
 	return p, true, nil
 }

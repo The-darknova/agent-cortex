@@ -104,13 +104,16 @@ func (b *SystemdBackend) Install(ctx context.Context, schedule, execPath, config
 		return fmt.Errorf("create systemd user dir: %w", err)
 	}
 
+	envFile := filepath.Join(filepath.Dir(configPath), "env")
 	serviceBody := fmt.Sprintf(`[Unit]
 Description=agent-cortex consolidation digest
 
 [Service]
 Type=oneshot
+# Optional environment file for CORTEX_LLM_KEY, CORTEX_S3_*, CORTEX_TURSO_TOKEN, or CORTEX_PASSPHRASE.
+EnvironmentFile=-%s
 ExecStart=%q --config %q digest --now
-`, execPath, configPath)
+`, envFile, execPath, configPath)
 
 	timerBody := fmt.Sprintf(`[Unit]
 Description=Periodic agent-cortex consolidation digest
@@ -131,10 +134,10 @@ WantedBy=timers.target
 	}
 
 	if _, stderr, err := b.Runner.Run(ctx, "", "systemctl", "--user", "daemon-reload"); err != nil {
-		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("systemctl daemon-reload", err, stderr)
 	}
 	if _, stderr, err := b.Runner.Run(ctx, "", "systemctl", "--user", "enable", "--now", "cortex-digest.timer"); err != nil {
-		return fmt.Errorf("systemctl enable timer: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("systemctl enable timer", err, stderr)
 	}
 	return nil
 }
@@ -191,7 +194,7 @@ func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPat
 	}
 	existing, stderr, err := b.Runner.Run(ctx, "", "crontab", "-l")
 	if err != nil && !isEmptyCrontabErr(stderr, err) {
-		return fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("crontab -l", err, stderr)
 	}
 
 	var kept []string
@@ -208,7 +211,7 @@ func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPat
 
 	newTab := strings.Join(kept, "\n") + "\n"
 	if _, stderr, err := b.Runner.Run(ctx, newTab, "crontab", "-"); err != nil {
-		return fmt.Errorf("install crontab: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("install crontab", err, stderr)
 	}
 	return nil
 }
@@ -219,7 +222,7 @@ func (b *CronBackend) Uninstall(ctx context.Context) error {
 		if isEmptyCrontabErr(stderr, err) {
 			return nil
 		}
-		return fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("crontab -l", err, stderr)
 	}
 	var kept []string
 	for _, line := range strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n") {
@@ -235,7 +238,7 @@ func (b *CronBackend) Uninstall(ctx context.Context) error {
 		newTab = strings.Join(kept, "\n") + "\n"
 	}
 	if _, stderr, err := b.Runner.Run(ctx, newTab, "crontab", "-"); err != nil {
-		return fmt.Errorf("update crontab: %v (%s)", err, strings.TrimSpace(stderr))
+		return formatCmdErr("update crontab", err, stderr)
 	}
 	return nil
 }
@@ -246,7 +249,7 @@ func (b *CronBackend) Status(ctx context.Context) (*ScheduleStatus, error) {
 		if isEmptyCrontabErr(stderr, err) {
 			return &ScheduleStatus{Backend: "cron", Installed: false, Active: false}, nil
 		}
-		return nil, fmt.Errorf("crontab -l: %v (%s)", err, strings.TrimSpace(stderr))
+		return nil, formatCmdErr("crontab -l", err, stderr)
 	}
 	for _, line := range strings.Split(existing, "\n") {
 		if strings.Contains(line, cronTag) {
@@ -270,6 +273,17 @@ func (b *CronBackend) Status(ctx context.Context) (*ScheduleStatus, error) {
 func isEmptyCrontabErr(stderr string, err error) bool {
 	s := strings.ToLower(stderr + " " + err.Error())
 	return strings.Contains(s, "no crontab")
+}
+
+func formatCmdErr(op string, err error, stderr string) error {
+	trimmed := strings.TrimSpace(stderr)
+	if errors.Is(err, exec.ErrNotFound) && strings.Contains(op, "crontab") {
+		return fmt.Errorf("%s: crontab binary not found in PATH (install cron/cronie or configure pipeline.scheduler_backend = \"systemd\")", op)
+	}
+	if trimmed != "" {
+		return fmt.Errorf("%s: %v (%s)", op, err, trimmed)
+	}
+	return fmt.Errorf("%s: %v", op, err)
 }
 
 // CronToOnCalendar converts a 5-field cron string into a systemd OnCalendar specification.

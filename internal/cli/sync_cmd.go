@@ -23,10 +23,7 @@ func init() {
 			}
 			defer func() { _ = cs.Close() }()
 
-			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
-			_, statErr := os.Stat(vaultPath)
-			creating := errors.Is(statErr, os.ErrNotExist)
-			passFn := makeSyncPassphraseProvider(app, creating)
+			passFn := makeSyncPassphraseProvider(app, false, false)
 
 			be, err := cortexsync.NewBackend(app.Cfg.Sync, passFn)
 			if err != nil {
@@ -39,12 +36,12 @@ func init() {
 	})
 }
 
-func makeSyncPassphraseProvider(app *App, creating bool) cortexsync.PassphraseProvider {
+func makeSyncPassphraseProvider(app *App, creating, allowInteractive bool) cortexsync.PassphraseProvider {
 	return func() ([]byte, error) {
 		pw, _, err := vault.ResolvePassphrase(vault.PassphraseOptions{
 			UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
 			Creating:         creating,
-			AllowInteractive: true,
+			AllowInteractive: allowInteractive,
 			Keyring:          app.keyring(),
 			TTY:              app.tty(),
 		})
@@ -56,6 +53,7 @@ func newSyncCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "sync",
 		Short: "Synchronize curated knowledge and ciphertext vault across PCs",
+		RunE:  parentSubcommandRunE,
 	}
 
 	pushCmd := &cobra.Command{
@@ -72,7 +70,15 @@ func newSyncCmd(app *App) *cobra.Command {
 			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
 			_, statErr := os.Stat(vaultPath)
 			creating := errors.Is(statErr, os.ErrNotExist)
-			passFn := makeSyncPassphraseProvider(app, creating)
+			if creating {
+				if probe, perr := cortexsync.NewBackend(app.Cfg.Sync, nil); perr == nil {
+					if st, serr := probe.Status(cmd.Context()); serr == nil && st.HasRemote {
+						// Joining an existing remote sync state: prompt to unlock, not create.
+						creating = false
+					}
+				}
+			}
+			passFn := makeSyncPassphraseProvider(app, creating, true)
 
 			be, err := cortexsync.NewBackend(app.Cfg.Sync, passFn)
 			if err != nil {
@@ -107,7 +113,7 @@ func newSyncCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = cs.Close() }()
 
-			passFn := makeSyncPassphraseProvider(app, false)
+			passFn := makeSyncPassphraseProvider(app, false, true)
 			be, err := cortexsync.NewBackend(app.Cfg.Sync, passFn)
 			if err != nil {
 				return WrapExitError(2, err)
@@ -141,7 +147,7 @@ func newSyncCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = cs.Close() }()
 
-			be, err := cortexsync.NewBackend(app.Cfg.Sync, makeSyncPassphraseProvider(app, false))
+			be, err := cortexsync.NewBackend(app.Cfg.Sync, makeSyncPassphraseProvider(app, false, true))
 			if err != nil {
 				return WrapExitError(2, err)
 			}

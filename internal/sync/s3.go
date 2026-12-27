@@ -261,12 +261,20 @@ func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 		if code != http.StatusOK {
 			return nil, fmt.Errorf("s3 get %s HTTP %d: %s", n, code, strings.TrimSpace(string(blob)))
 		}
-		if hasManifest && manifest.SnapshotSHA256 != "" {
+		if b.cfg.EncryptRemoteDB {
+			if !hasManifest {
+				return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest.json is missing")
+			}
+			if strings.TrimSpace(manifest.SnapshotSHA256) == "" {
+				return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
+			}
+		}
+		if hasManifest && strings.TrimSpace(manifest.SnapshotSHA256) != "" {
 			if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
 				return nil, fmt.Errorf("s3 snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
 			}
 		}
-		snap, err := decodeSnapshot(blob, b.passFn)
+		snap, err := decodeSnapshot(blob, b.cfg.EncryptRemoteDB, b.passFn)
 		if err != nil {
 			return nil, err
 		}
@@ -292,8 +300,16 @@ func (b *S3Backend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, fmt.Errorf("s3 get vault.enc: %w", err)
 	}
 	if code == http.StatusOK && len(vBlob) > 0 {
+		if b.cfg.EncryptRemoteDB {
+			if !hasManifest {
+				return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest.json is missing")
+			}
+			if strings.TrimSpace(manifest.VaultSHA256) == "" {
+				return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest vault_sha256 is empty")
+			}
+		}
 		actualHash := SHA256Hex(vBlob)
-		if hasManifest && manifest.VaultSHA256 != "" && actualHash != manifest.VaultSHA256 {
+		if hasManifest && strings.TrimSpace(manifest.VaultSHA256) != "" && actualHash != manifest.VaultSHA256 {
 			return nil, fmt.Errorf("s3 vault.enc SHA-256 mismatch: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
 		}
 		state.VaultBytes = vBlob

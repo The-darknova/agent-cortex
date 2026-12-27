@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -84,16 +86,34 @@ func (b *TursoBackend) endpoint() (string, string, error) {
 	if strings.HasPrefix(raw, "libsql://") {
 		raw = "https://" + strings.TrimPrefix(raw, "libsql://")
 	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "", "", fmt.Errorf("invalid sync.turso_url %q", b.cfg.TursoURL)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", "", fmt.Errorf("unsupported sync.turso_url scheme %q", parsed.Scheme)
+	}
 	raw = strings.TrimRight(raw, "/") + "/v2/pipeline"
 
 	token := ""
 	if b.cfg.TursoAuthTokenEnv != "" {
 		token = strings.TrimSpace(os.Getenv(b.cfg.TursoAuthTokenEnv))
 	}
-	if token == "" && strings.HasPrefix(raw, "https://") {
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) && token != "" {
+		return "", "", fmt.Errorf("refusing to send Turso auth token over plaintext HTTP to %q (use https:// or libsql://)", parsed.Host)
+	}
+	if token == "" && parsed.Scheme == "https" {
 		return "", "", fmt.Errorf("missing Turso auth token in env %s", b.cfg.TursoAuthTokenEnv)
 	}
 	return raw, token, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (b *TursoBackend) execPipeline(ctx context.Context, stmts []hranaStmt) (*hranaPipelineResp, error) {
@@ -203,13 +223,39 @@ func (b *TursoBackend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBy
 			},
 		})
 	} else {
-		stmts = append(stmts,
-			hranaStmt{SQL: `BEGIN`},
-			hranaStmt{SQL: `DELETE FROM relations`},
-			hranaStmt{SQL: `DELETE FROM entity_aliases`},
-			hranaStmt{SQL: `DELETE FROM entities`},
-			hranaStmt{SQL: `DELETE FROM rules`},
-		)
+		// Read existing entity IDs/names to remove only colliding stale IDs instead of wiping entire tables.
+		existingResp, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT id, canonical_name FROM entities`}})
+		if err != nil {
+			return err
+		}
+		desiredByID := make(map[string]string, len(snapshot.Entities))
+		desiredByName := make(map[string]string, len(snapshot.Entities))
+		for _, e := range snapshot.Entities {
+			desiredByID[e.ID] = e.CanonicalName
+			desiredByName[e.CanonicalName] = e.ID
+		}
+		var staleIDs []string
+		for _, r := range getRows(existingResp, 0) {
+			if len(r) < 2 {
+				continue
+			}
+			rid, rname := valStr(r[0]), valStr(r[1])
+			if newName, sameID := desiredByID[rid]; sameID && newName == rname {
+				continue
+			}
+			if _, nameConflict := desiredByName[rname]; nameConflict {
+				staleIDs = append(staleIDs, rid)
+			}
+		}
+
+		stmts = append(stmts, hranaStmt{SQL: `BEGIN`})
+		for _, sid := range staleIDs {
+			stmts = append(stmts,
+				hranaStmt{SQL: `DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?`, Args: []hranaValue{textVal(sid), textVal(sid)}},
+				hranaStmt{SQL: `DELETE FROM entity_aliases WHERE entity_id = ?`, Args: []hranaValue{textVal(sid)}},
+				hranaStmt{SQL: `DELETE FROM entities WHERE id = ?`, Args: []hranaValue{textVal(sid)}},
+			)
+		}
 		for _, e := range snapshot.Entities {
 			attrJSON, _ := json.Marshal(e.Attributes)
 			stmts = append(stmts, hranaStmt{
@@ -338,11 +384,22 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 				return nil, fmt.Errorf("decode remote vault base64: %w", err)
 			}
 			actualHash := SHA256Hex(vb)
-			storedHash := valStr(rows[0][1])
+			storedHash := strings.TrimSpace(valStr(rows[0][1]))
+			if b.cfg.EncryptRemoteDB {
+				if !hasManifest {
+					return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest.json is missing")
+				}
+				if strings.TrimSpace(manifest.VaultSHA256) == "" {
+					return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest vault_sha256 is empty")
+				}
+				if storedHash == "" {
+					return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but stored sha256 is empty")
+				}
+			}
 			if storedHash != "" && actualHash != storedHash {
 				return nil, fmt.Errorf("turso vault.enc SHA-256 mismatch against stored sha256: got %s, stored %s", actualHash, storedHash)
 			}
-			if hasManifest && manifest.VaultSHA256 != "" && actualHash != manifest.VaultSHA256 {
+			if hasManifest && strings.TrimSpace(manifest.VaultSHA256) != "" && actualHash != manifest.VaultSHA256 {
 				return nil, fmt.Errorf("turso vault.enc SHA-256 mismatch against manifest: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
 			}
 			state.VaultBytes = vb
@@ -356,12 +413,16 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 			if err != nil {
 				return nil, fmt.Errorf("decode remote encrypted snapshot: %w", err)
 			}
-			if hasManifest && manifest.SnapshotSHA256 != "" {
-				if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
-					return nil, fmt.Errorf("turso snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
-				}
+			if !hasManifest {
+				return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest.json is missing")
 			}
-			snap, err := decodeSnapshot(blob, b.passFn)
+			if strings.TrimSpace(manifest.SnapshotSHA256) == "" {
+				return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
+			}
+			if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+				return nil, fmt.Errorf("turso snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+			}
+			snap, err := decodeSnapshot(blob, true, b.passFn)
 			if err != nil {
 				return nil, err
 			}
@@ -457,12 +518,13 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 
 func (b *TursoBackend) Status(ctx context.Context) (*BackendStatus, error) {
 	st := &BackendStatus{Backend: "turso", Detail: b.cfg.TursoURL}
-	if err := b.ensureSchema(ctx); err != nil {
-		st.Detail = err.Error()
-		return st, err
-	}
 	resp, err := b.execPipeline(ctx, []hranaStmt{{SQL: `SELECT value FROM cortex_sync_meta WHERE key = 'manifest'`}})
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			st.Reachable = true
+			st.HasRemote = false
+			return st, nil
+		}
 		st.Detail = err.Error()
 		return st, err
 	}

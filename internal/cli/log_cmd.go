@@ -13,6 +13,7 @@ func newLogCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "log",
 		Short: "Search and slice local staging logs progressively",
+		RunE:  parentSubcommandRunE,
 	}
 
 	var (
