@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/The-darknova/agent-cortex/internal/execproxy"
 	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/The-darknova/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
@@ -21,14 +22,18 @@ func newSecretCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "secret",
 		Short: "Manage zero-exposure encrypted vault secrets (never exports plaintext)",
+		RunE:  parentSubcommandRunE,
 	}
 
 	var (
-		setScope     string
-		setDesc      string
-		setAllowBins []string
-		setStdin     bool
-		setClipboard bool
+		setScope         string
+		setDesc          string
+		setDescription   string
+		setAllowBins     []string
+		setClearBins     bool
+		setStdin         bool
+		setRaw           bool
+		setClipboard     bool
 	)
 	setCmd := &cobra.Command{
 		Use:   "set <key>",
@@ -47,6 +52,28 @@ func newSecretCmd(app *App) *cobra.Command {
 			if setStdin && setClipboard {
 				return NewExitError(2, "--stdin and --from-clipboard are mutually exclusive")
 			}
+			if setRaw && !setStdin {
+				return NewExitError(2, "--raw requires --stdin")
+			}
+			if cmd.Flags().Changed("allow-bin") && setClearBins {
+				return NewExitError(2, "--allow-bin and --clear-allow-bins are mutually exclusive")
+			}
+			if cmd.Flags().Changed("allow-bin") {
+				for _, b := range setAllowBins {
+					if strings.TrimSpace(b) == "" {
+						return NewExitError(2, "--allow-bin must not be empty; use --clear-allow-bins to remove restrictions")
+					}
+				}
+			}
+			hasDesc := cmd.Flags().Changed("desc")
+			descVal := setDesc
+			if cmd.Flags().Changed("description") {
+				if hasDesc && setDesc != setDescription {
+					return NewExitError(2, "--desc and --description conflict")
+				}
+				hasDesc = true
+				descVal = setDescription
+			}
 
 			var secretVal string
 			switch {
@@ -55,7 +82,11 @@ func newSecretCmd(app *App) *cobra.Command {
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
 				}
-				secretVal = strings.TrimRight(string(raw), "\r\n")
+				if setRaw {
+					secretVal = string(raw)
+				} else {
+					secretVal = strings.TrimRight(string(raw), "\r\n")
+				}
 				clear(raw)
 			case setClipboard:
 				val, err := app.clipboard().ReadAndClear()
@@ -73,6 +104,9 @@ func newSecretCmd(app *App) *cobra.Command {
 			}
 			if secretVal == "" {
 				return NewExitError(2, "secret value must not be empty")
+			}
+			if len(secretVal) < 6 && !app.JSONMode {
+				_, _ = fmt.Fprintf(app.Stderr, "warning: secret %q is shorter than 6 characters and may cause over-redaction in cortex exec output\n", key)
 			}
 
 			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
@@ -92,15 +126,25 @@ func newSecretCmd(app *App) *cobra.Command {
 			}
 			defer v.Close()
 
+			hasBins := cmd.Flags().Changed("allow-bin") || setClearBins
+			var binsVal []string
+			if cmd.Flags().Changed("allow-bin") {
+				var rerr error
+				binsVal, rerr = resolveAllowBinFlags(app, setAllowBins)
+				if rerr != nil {
+					return WrapExitError(2, rerr)
+				}
+			}
+
 			if err := v.Set(
 				key,
 				secretVal,
 				setScope,
-				setDesc,
-				setAllowBins,
+				descVal,
+				binsVal,
 				cmd.Flags().Changed("scope"),
-				cmd.Flags().Changed("desc"),
-				cmd.Flags().Changed("allow-bin"),
+				hasDesc,
+				hasBins,
 			); err != nil {
 				return WrapExitError(2, err)
 			}
@@ -120,8 +164,11 @@ func newSecretCmd(app *App) *cobra.Command {
 	}
 	setCmd.Flags().StringVar(&setScope, "scope", "global", "Secret scope tag")
 	setCmd.Flags().StringVar(&setDesc, "desc", "", "Secret description")
+	setCmd.Flags().StringVar(&setDescription, "description", "", "Alias for --desc")
 	setCmd.Flags().StringArrayVar(&setAllowBins, "allow-bin", nil, "Restrict execution to specific binary name or path")
+	setCmd.Flags().BoolVar(&setClearBins, "clear-allow-bins", false, "Explicitly clear allowed_bins restrictions (allow any binary)")
 	setCmd.Flags().BoolVar(&setStdin, "stdin", false, "Read secret value from stdin")
+	setCmd.Flags().BoolVar(&setRaw, "raw", false, "Preserve trailing newlines when reading from --stdin")
 	setCmd.Flags().BoolVar(&setClipboard, "from-clipboard", false, "Read secret value once from clipboard and clear it")
 
 	var (
@@ -164,7 +211,21 @@ func newSecretCmd(app *App) *cobra.Command {
 			}
 			defer v.Close()
 
-			if err := v.ImportPairs(pairs, impScope, impAllowBins, cmd.Flags().Changed("scope"), cmd.Flags().Changed("allow-bin")); err != nil {
+			var resolvedBins []string
+			if cmd.Flags().Changed("allow-bin") {
+				for _, b := range impAllowBins {
+					if strings.TrimSpace(b) == "" {
+						return NewExitError(2, "--allow-bin must not be empty")
+					}
+				}
+				var rerr error
+				resolvedBins, rerr = resolveAllowBinFlags(app, impAllowBins)
+				if rerr != nil {
+					return WrapExitError(2, rerr)
+				}
+			}
+
+			if err := v.ImportPairs(pairs, impScope, resolvedBins, cmd.Flags().Changed("scope"), cmd.Flags().Changed("allow-bin")); err != nil {
 				return WrapExitError(2, err)
 			}
 			if err := v.Save(); err != nil {
@@ -292,8 +353,30 @@ func newSecretCmd(app *App) *cobra.Command {
 	return parent
 }
 
+func resolveAllowBinFlags(app *App, rawBins []string) ([]string, error) {
+	resolved := make([]string, 0, len(rawBins))
+	for _, raw := range rawBins {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			resolved = append(resolved, raw)
+			continue
+		}
+		canon, fromTrusted, err := execproxy.ResolveAllowedBin(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("resolve --allow-bin %q: %w", trimmed, err)
+		}
+		if !fromTrusted && !app.JSONMode {
+			_, _ = fmt.Fprintf(app.Stderr, "warning: --allow-bin %q pinned outside trusted system directories: %s\n", trimmed, canon)
+		}
+		resolved = append(resolved, canon)
+	}
+	return resolved, nil
+}
+
 func mapVaultOpenErr(err error) error {
-	if errors.Is(err, vault.ErrAuthDenied) {
+	if errors.Is(err, vault.ErrAuthDenied) ||
+		errors.Is(err, vault.ErrDecryptFailed) ||
+		errors.Is(err, vault.ErrInvalidEnvelope) {
 		return WrapExitError(3, err)
 	}
 	if errors.Is(err, os.ErrNotExist) {

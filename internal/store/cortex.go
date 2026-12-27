@@ -137,6 +137,11 @@ LIMIT 1`, name).Scan(&entityID, &existingTyp, &existingSum, &existingRaw, &exist
 	for k, v := range in.Attributes {
 		attrs[k] = v
 	}
+	for _, k := range in.UnsetAttributes {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			delete(attrs, trimmed)
+		}
+	}
 	attrsJSON, err := json.Marshal(attrs)
 	if err != nil {
 		return nil, fmt.Errorf("marshal entity attributes: %w", err)
@@ -197,6 +202,19 @@ ON CONFLICT(alias) DO UPDATE SET
     deleted_at = NULL`,
 			alias, entityID, now, s.deviceID); err != nil {
 			return nil, fmt.Errorf("upsert entity alias %q: %w", alias, err)
+		}
+	}
+	for _, rawAlias := range in.RemoveAliases {
+		alias := strings.TrimSpace(rawAlias)
+		if alias == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE entity_aliases
+SET deleted_at = ?, updated_at = ?, device_id = ?
+WHERE LOWER(alias) = LOWER(?) AND entity_id = ? AND deleted_at IS NULL`,
+			now, now, s.deviceID, alias, entityID); err != nil {
+			return nil, fmt.Errorf("remove entity alias %q: %w", alias, err)
 		}
 	}
 
@@ -383,6 +401,14 @@ func (s *CortexStore) DeleteEntity(ctx context.Context, name string) error {
 SELECT id FROM entities
 WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL
 LIMIT 1`, q).Scan(&entityID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `
+SELECT e.id
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
+LIMIT 1`, q).Scan(&entityID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

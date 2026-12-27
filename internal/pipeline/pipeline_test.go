@@ -542,3 +542,65 @@ func TestScheduleSystemdAndCronBackends(t *testing.T) {
 		t.Fatalf("cron uninstall unexpected state: %q", cronRunner.crontab)
 	}
 }
+
+func TestDigestDryRunMatchesLiveSameBatchRefinements(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Core.DataDir = dataDir
+	cfg.Pipeline.AutoMergeConfidence = 0.85
+	cfg.Pipeline.SelfImprove = true
+	cfg.Sync.Backend = "none"
+
+	cs, err := store.OpenCortex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	ss, err := store.OpenStaging(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	if _, err := ss.IngestChunks(ctx, "s-parity", "claude-code", "/repo", []store.ChunkInput{
+		{Role: "user", Content: "configured nas-01 and playbook rule"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := &mockWorker{
+		resp: &DigestResponse{
+			EntitiesUpsert: []EntityCandidate{
+				{CanonicalName: "nas-01", Type: "host", Summary: "Initial NAS summary", Confidence: 0.92},
+			},
+			RulesUpsert: []RuleCandidate{
+				{Category: "playbook", Title: "Backup check", Content: "Run backup verify", Scope: "global", Confidence: 0.91},
+			},
+			Refinements: []Refinement{
+				{TargetType: "entity", TargetNameOrID: "nas-01", UpdatedSummary: "Refined NAS summary", Confidence: 0.95},
+				{TargetType: "rule", TargetNameOrID: "Backup check", UpdatedSummary: "Run backup verify with checksum", Confidence: 0.94},
+			},
+		},
+	}
+
+	dryRes, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: worker, DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run digest: %v", err)
+	}
+	liveRes, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: worker, DryRun: false})
+	if err != nil {
+		t.Fatalf("live digest: %v", err)
+	}
+
+	if dryRes.EntitiesMerged != liveRes.EntitiesMerged ||
+		dryRes.RulesMerged != liveRes.RulesMerged ||
+		dryRes.LessonsMerged != liveRes.LessonsMerged ||
+		dryRes.RefinementsMerged != liveRes.RefinementsMerged ||
+		dryRes.PendingQueued != liveRes.PendingQueued {
+		t.Fatalf("dry-run diverged from live:\n dry: %+v\nlive: %+v", dryRes, liveRes)
+	}
+	if dryRes.RefinementsMerged != 2 || dryRes.PendingQueued != 0 {
+		t.Fatalf("expected 2 refinements merged and 0 pending, got dry=%+v", dryRes)
+	}
+}

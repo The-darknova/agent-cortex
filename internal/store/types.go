@@ -206,13 +206,15 @@ type EntityDetail struct {
 }
 
 type SetEntityInput struct {
-	CanonicalName string
-	Type          string
-	Summary       *string
-	Attributes    map[string]string
-	Aliases       []string
-	Confidence    *float64
-	Source        string
+	CanonicalName   string
+	Type            string
+	Summary         *string
+	Attributes      map[string]string
+	UnsetAttributes []string
+	Aliases         []string
+	RemoveAliases   []string
+	Confidence      *float64
+	Source          string
 }
 
 type Rule struct {

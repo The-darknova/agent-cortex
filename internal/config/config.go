@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,7 +76,7 @@ type SyncConfig struct {
 	TursoAuthTokenEnv string `toml:"turso_auth_token_env" json:"turso_auth_token_env"`
 }
 
-// DefaultConfig returns a Config populated with SPEC.md §2.3 defaults.
+// DefaultConfig returns a Config populated with docs/SPEC.md §4 defaults.
 func DefaultConfig() *Config {
 	return &Config{
 		Core: CoreConfig{
@@ -332,7 +334,7 @@ func WriteDefault(path string, force bool) (written bool, err error) {
 	return true, nil
 }
 
-// Validate enforces all SPEC.md §2.3 validation rules.
+// Validate enforces all docs/SPEC.md §4 validation rules.
 func (c *Config) Validate() error {
 	var errs []string
 
@@ -357,8 +359,17 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Pipeline.WorkerModel) == "" {
 		errs = append(errs, "pipeline.worker_model must not be empty")
 	}
-	if c.Pipeline.AutoMergeConfidence < 0.0 || c.Pipeline.AutoMergeConfidence > 1.0 {
+	if math.IsNaN(c.Pipeline.AutoMergeConfidence) || math.IsInf(c.Pipeline.AutoMergeConfidence, 0) ||
+		c.Pipeline.AutoMergeConfidence < 0.0 || c.Pipeline.AutoMergeConfidence > 1.0 {
 		errs = append(errs, fmt.Sprintf("pipeline.auto_merge_confidence must be in [0.0, 1.0] (got %v)", c.Pipeline.AutoMergeConfidence))
+	}
+	if c.Pipeline.WorkerProvider != "ollama" && strings.TrimSpace(c.Pipeline.WorkerAPIKeyEnv) == "" {
+		errs = append(errs, "pipeline.worker_api_key_env must not be empty for non-ollama worker_provider")
+	}
+	if raw := strings.TrimSpace(c.Pipeline.WorkerBaseURL); raw != "" {
+		if err := validateEndpointURL(raw, "http", "https"); err != nil {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_base_url invalid: %v", err))
+		}
 	}
 	if c.Pipeline.MaxChunksPerDigest < 1 {
 		errs = append(errs, fmt.Sprintf("pipeline.max_chunks_per_digest must be >= 1 (got %d)", c.Pipeline.MaxChunksPerDigest))
@@ -394,9 +405,33 @@ func (c *Config) Validate() error {
 	if c.Sync.SSHPort < 1 || c.Sync.SSHPort > 65535 {
 		errs = append(errs, fmt.Sprintf("sync.ssh_port must be in 1..65535 (got %d)", c.Sync.SSHPort))
 	}
+	if raw := strings.TrimSpace(c.Sync.S3Endpoint); raw != "" {
+		if err := validateEndpointURL(raw, "http", "https"); err != nil {
+			errs = append(errs, fmt.Sprintf("sync.s3_endpoint invalid: %v", err))
+		}
+	}
+	if raw := strings.TrimSpace(c.Sync.TursoURL); raw != "" {
+		if err := validateEndpointURL(raw, "http", "https", "libsql"); err != nil {
+			errs = append(errs, fmt.Sprintf("sync.turso_url invalid: %v", err))
+		}
+	}
 
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func validateEndpointURL(raw string, allowedSchemes ...string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Host == "" {
+		return errors.New("missing host")
+	}
+	if !slices.Contains(allowedSchemes, u.Scheme) {
+		return fmt.Errorf("unsupported scheme %q (expected one of %s)", u.Scheme, strings.Join(allowedSchemes, ", "))
 	}
 	return nil
 }
@@ -419,7 +454,68 @@ func ValidateCron(expr string) error {
 			return fmt.Errorf("field %d (%q): %w", i+1, f, err)
 		}
 	}
+	if fields[2] != "*" && fields[3] != "*" {
+		doms := expandCronFieldValues(fields[2], 1, 31)
+		months := expandCronFieldValues(fields[3], 1, 12)
+		if len(doms) > 0 && len(months) > 0 {
+			maxDays := [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+			possible := false
+			for _, m := range months {
+				for _, d := range doms {
+					if d <= maxDays[m] {
+						possible = true
+						break
+					}
+				}
+				if possible {
+					break
+				}
+			}
+			if !possible {
+				return fmt.Errorf("impossible calendar date: day-of-month %q does not occur in month %q", fields[2], fields[3])
+			}
+		}
+	}
 	return nil
+}
+
+func expandCronFieldValues(field string, minVal, maxVal int) []int {
+	var out []int
+	for _, part := range strings.Split(field, ",") {
+		step := 1
+		rangeExpr := part
+		if strings.Contains(part, "/") {
+			halves := strings.SplitN(part, "/", 2)
+			s, err := strconv.Atoi(halves[1])
+			if err != nil || s < 1 {
+				continue
+			}
+			step = s
+			rangeExpr = halves[0]
+		}
+		start, end := minVal, maxVal
+		if rangeExpr != "*" {
+			if strings.Contains(rangeExpr, "-") {
+				bounds := strings.SplitN(rangeExpr, "-", 2)
+				s, e1 := strconv.Atoi(bounds[0])
+				e, e2 := strconv.Atoi(bounds[1])
+				if e1 != nil || e2 != nil {
+					continue
+				}
+				start, end = s, e
+			} else {
+				v, err := strconv.Atoi(rangeExpr)
+				if err != nil {
+					continue
+				}
+				start, end = v, v
+			}
+		}
+		for v := start; v <= end; v += step {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func validateCronField(field string, minVal, maxVal int) error {
