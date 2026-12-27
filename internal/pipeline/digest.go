@@ -254,7 +254,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		}
 
 		conflict := false
-		if existing != nil && existing.Entity.Source == "user_direct" {
+		if existing != nil && isProtectedSource(existing.Entity.Source) {
 			if ct := strings.TrimSpace(cand.Type); ct != "" && ct != existing.Entity.Type {
 				conflict = true
 			}
@@ -272,16 +272,23 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 		}
 
 		if conflict || cand.Confidence < threshold {
-			res.PendingQueued++
-			if dryRun {
-				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", targetName, cand.Confidence, conflict))
-				continue
-			}
 			queued := cand
 			queued.CanonicalName = targetName
 			rawJSON, err := json.Marshal(queued)
 			if err != nil {
 				return err
+			}
+			rejected, rerr := cs.HasRejectedRuleProposal(ctx, "entity_review", "global", targetName, string(rawJSON))
+			if rerr != nil {
+				return rerr
+			}
+			if rejected {
+				continue
+			}
+			res.PendingQueued++
+			if dryRun {
+				res.Plan = append(res.Plan, fmt.Sprintf("queue entity_review: %s (conf=%.2f conflict=%t)", targetName, cand.Confidence, conflict))
+				continue
 			}
 			conf := cand.Confidence
 			if _, err := cs.AddRule(ctx, store.AddRuleInput{
@@ -316,7 +323,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 					attrs[k] = v
 				}
 				aliases = append(aliases, existing.Aliases...)
-				if existing.Entity.Source != "user_direct" {
+				if !isProtectedSource(existing.Entity.Source) {
 					if strings.TrimSpace(cand.Type) != "" {
 						ent.Type = cand.Type
 					}
@@ -335,8 +342,8 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			recordPlannedEntity(&store.EntityDetail{Entity: ent, Aliases: aliases})
 			continue
 		}
-		if existing != nil && existing.Entity.Source == "user_direct" {
-			// Preserve user_direct source, summary, type, and confidence; only add non-conflicting attrs/aliases.
+		if existing != nil && isProtectedSource(existing.Entity.Source) {
+			// Preserve protected source, summary, type, and confidence; only add non-conflicting attrs/aliases.
 			conf := existing.Entity.Confidence
 			if _, err := cs.SetEntity(ctx, store.SetEntityInput{
 				CanonicalName: targetName,
@@ -345,7 +352,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 				Attributes:    cand.Attributes,
 				Aliases:       cand.Aliases,
 				Confidence:    &conf,
-				Source:        "user_direct",
+				Source:        existing.Entity.Source,
 			}); err != nil {
 				return err
 			}
@@ -414,7 +421,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			if err == nil {
 				found = true
 				entDetail = d
-				userDirect = d.Entity.Source == "user_direct"
+				userDirect = isProtectedSource(d.Entity.Source)
 			} else if !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
@@ -423,7 +430,7 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			if err == nil {
 				found = true
 				ruleTarget = r
-				userDirect = r.Source == "user_direct"
+				userDirect = isProtectedSource(r.Source)
 			} else if !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
@@ -471,14 +478,21 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			continue
 		}
 
+		rawJSON, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		rejected, rerr := cs.HasRejectedRuleProposal(ctx, "refinement_review", "global", tt+":"+target, string(rawJSON))
+		if rerr != nil {
+			return rerr
+		}
+		if rejected {
+			continue
+		}
 		res.PendingQueued++
 		if dryRun {
 			res.Plan = append(res.Plan, fmt.Sprintf("queue refinement_review: %s:%s (conf=%.2f)", tt, target, ref.Confidence))
 			continue
-		}
-		rawJSON, err := json.Marshal(ref)
-		if err != nil {
-			return err
 		}
 		conf := ref.Confidence
 		if _, err := cs.AddRule(ctx, store.AddRuleInput{
@@ -495,6 +509,10 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 	}
 
 	return nil
+}
+
+func isProtectedSource(source string) bool {
+	return source == "user_direct" || source == "digest_reviewed"
 }
 
 func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandidate, threshold float64, dryRun bool, res *DigestResult, isLesson bool, plannedByKey, plannedByTitle map[string]*store.Rule) error {
@@ -532,12 +550,19 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 		}
 	}
 
-	conflict := existing != nil && existing.Source == "user_direct" && strings.TrimSpace(existing.Content) != content
-	if existing != nil && existing.Source == "user_direct" && !conflict {
-		// Identical user_direct rule already active; do not duplicate or overwrite.
+	conflict := existing != nil && isProtectedSource(existing.Source) && strings.TrimSpace(existing.Content) != content
+	if existing != nil && isProtectedSource(existing.Source) && !conflict {
+		// Identical protected rule already active; do not duplicate or overwrite.
 		return nil
 	}
 	if conflict || rc.Confidence < threshold {
+		rejected, rerr := cs.HasRejectedRuleProposal(ctx, cat, scope, title, content)
+		if rerr != nil {
+			return rerr
+		}
+		if rejected {
+			return nil
+		}
 		res.PendingQueued++
 		if dryRun {
 			res.Plan = append(res.Plan, fmt.Sprintf("queue rule (%s): %s (conf=%.2f conflict=%t)", cat, title, rc.Confidence, conflict))
@@ -582,7 +607,7 @@ func applyRuleCandidate(ctx context.Context, cs *store.CortexStore, rc RuleCandi
 	}
 
 	conf := rc.Confidence
-	if existing != nil && existing.Source != "user_direct" {
+	if existing != nil && !isProtectedSource(existing.Source) {
 		_, err := cs.UpdateRule(ctx, existing.ID, title, content, scope, "active", "digest_auto", &conf)
 		return err
 	}

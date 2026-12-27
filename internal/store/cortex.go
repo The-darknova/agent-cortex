@@ -1318,6 +1318,7 @@ func (s *CortexStore) FindActiveRuleByKey(ctx context.Context, category, title, 
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
 FROM rules
 WHERE deleted_at IS NULL
+  AND status = 'active'
   AND category = ?
   AND LOWER(title) = LOWER(?)
   AND scope = ?
@@ -1380,11 +1381,20 @@ WHERE id = ? AND deleted_at IS NULL`, strings.TrimSpace(id)).Scan(
 
 // ListPendingReview returns all non-deleted pending_review rows including entity_review and refinement_review.
 func (s *CortexStore) ListPendingReview(ctx context.Context) ([]Rule, error) {
+	return s.listRulesByStatus(ctx, "pending_review")
+}
+
+// ListRejectedReview returns all non-deleted rejected rows including entity_review and refinement_review.
+func (s *CortexStore) ListRejectedReview(ctx context.Context) ([]Rule, error) {
+	return s.listRulesByStatus(ctx, "rejected")
+}
+
+func (s *CortexStore) listRulesByStatus(ctx context.Context, status string) ([]Rule, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
 FROM rules
-WHERE deleted_at IS NULL AND status = 'pending_review'
-ORDER BY created_at ASC, id ASC`)
+WHERE deleted_at IS NULL AND status = ?
+ORDER BY created_at ASC, id ASC`, status)
 	if err != nil {
 		return nil, err
 	}
@@ -1399,6 +1409,36 @@ ORDER BY created_at ASC, id ASC`)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ReopenRejectedReview moves a rejected review item back to pending_review.
+func (s *CortexStore) ReopenRejectedReview(ctx context.Context, id string) (*Rule, error) {
+	item, err := s.GetRuleByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if item.Status != "rejected" {
+		return nil, fmt.Errorf("item %q is not rejected (status=%s)", id, item.Status)
+	}
+	return s.UpdateRule(ctx, item.ID, "", "", "", "pending_review", "", nil)
+}
+
+// HasRejectedRuleProposal reports whether an identical proposal already exists with status='rejected'.
+func (s *CortexStore) HasRejectedRuleProposal(ctx context.Context, category, scope, title, content string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'rejected'
+  AND category = ?
+  AND scope = ?
+  AND LOWER(title) = LOWER(?)
+  AND content = ?`,
+		strings.TrimSpace(category), strings.TrimSpace(scope), strings.TrimSpace(title), strings.TrimSpace(content)).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // UpdateRule updates a rule's fields and refreshes cortex_fts transactionally.
