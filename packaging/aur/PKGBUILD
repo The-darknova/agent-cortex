@@ -7,7 +7,7 @@ url="https://github.com/The-darknova/agent-cortex"
 license=('MIT')
 makedepends=('go')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('72ad0223745442b79ff0911de16c01f569e1096661ea1fc03b368f9e3ba4ae71')
 
 build() {
   cd "${pkgname}-${pkgver}"

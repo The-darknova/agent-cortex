@@ -8,6 +8,6 @@ pkgbase = agent-cortex
 	license = MIT
 	makedepends = go
 	source = agent-cortex-0.1.0.tar.gz::https://github.com/The-darknova/agent-cortex/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 72ad0223745442b79ff0911de16c01f569e1096661ea1fc03b368f9e3ba4ae71
 
 pkgname = agent-cortex
