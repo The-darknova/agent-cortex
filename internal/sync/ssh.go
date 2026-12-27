@@ -58,22 +58,37 @@ func (b *SSHBackend) dial(ctx context.Context) (*ssh.Client, *sftp.Client, strin
 	}
 
 	auth := b.AuthMethods
+	var agentConn net.Conn
+	defer func() {
+		if agentConn != nil {
+			_ = agentConn.Close()
+		}
+	}()
 	if len(auth) == 0 {
+		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+			if conn, err := net.Dial("unix", sock); err == nil {
+				agentConn = conn
+				ag := agent.NewClient(conn)
+				auth = append(auth, ssh.PublicKeysCallback(ag.Signers))
+			}
+		}
 		if strings.TrimSpace(b.cfg.SSHKeyPath) != "" {
 			keyBytes, err := os.ReadFile(b.cfg.SSHKeyPath)
 			if err != nil {
 				return nil, nil, "", fmt.Errorf("read ssh_key_path %q: %w", b.cfg.SSHKeyPath, err)
 			}
-			signer, err := ssh.ParsePrivateKey(keyBytes)
+			signer, err := parseSSHPrivateKey(keyBytes)
 			if err != nil {
-				return nil, nil, "", fmt.Errorf("parse ssh_key_path %q: %w", b.cfg.SSHKeyPath, err)
-			}
-			auth = append(auth, ssh.PublicKeys(signer))
-		}
-		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-			if conn, err := net.Dial("unix", sock); err == nil {
-				ag := agent.NewClient(conn)
-				auth = append(auth, ssh.PublicKeysCallback(ag.Signers))
+				var missingErr *ssh.PassphraseMissingError
+				if errors.As(err, &missingErr) && len(auth) > 0 {
+					// Encrypted key with no CORTEX_SSH_KEY_PASSPHRASE set: fall back to SSH agent.
+				} else if errors.As(err, &missingErr) {
+					return nil, nil, "", fmt.Errorf("ssh_key_path %q is encrypted: set CORTEX_SSH_KEY_PASSPHRASE or load it into SSH_AUTH_SOCK", b.cfg.SSHKeyPath)
+				} else {
+					return nil, nil, "", fmt.Errorf("parse ssh_key_path %q: %w", b.cfg.SSHKeyPath, err)
+				}
+			} else {
+				auth = append([]ssh.AuthMethod{ssh.PublicKeys(signer)}, auth...)
 			}
 		}
 	}
@@ -131,6 +146,20 @@ func (b *SSHBackend) dial(ctx context.Context) (*ssh.Client, *sftp.Client, strin
 	}
 
 	return sshClient, sftpClient, remoteDir, nil
+}
+
+func parseSSHPrivateKey(keyBytes []byte) (ssh.Signer, error) {
+	signer, err := ssh.ParsePrivateKey(keyBytes)
+	if err == nil {
+		return signer, nil
+	}
+	var missingErr *ssh.PassphraseMissingError
+	if errors.As(err, &missingErr) {
+		if pw := os.Getenv("CORTEX_SSH_KEY_PASSPHRASE"); pw != "" {
+			return ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(pw))
+		}
+	}
+	return nil, err
 }
 
 func (b *SSHBackend) snapshotFilename() string {
@@ -243,35 +272,65 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 	}()
 
 	state := &RemoteState{}
+	var (
+		manifest    Manifest
+		hasManifest bool
+	)
 
 	if mBytes, err := sftpReadOptional(sftpClient, path.Join(remoteDir, "manifest.json")); err != nil {
 		return nil, err
 	} else if len(mBytes) > 0 {
-		var m Manifest
-		if err := json.Unmarshal(mBytes, &m); err == nil {
-			state.UpdatedAt = m.UpdatedAt
+		if err := json.Unmarshal(mBytes, &manifest); err != nil {
+			return nil, fmt.Errorf("ssh decode manifest: %w", err)
 		}
+		hasManifest = true
+		state.UpdatedAt = manifest.UpdatedAt
 	}
 
-	// Support reading whichever snapshot format exists remotely (.enc or .json), preferring configured mode.
+	if b.cfg.EncryptRemoteDB && hasManifest && !manifest.Encrypted {
+		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
+	}
+
 	names := []string{b.snapshotFilename()}
-	if b.cfg.EncryptRemoteDB {
-		names = append(names, "cortex-snapshot.json")
-	} else {
+	if !b.cfg.EncryptRemoteDB {
 		names = append(names, "cortex-snapshot.enc")
 	}
+	foundSnap := false
 	for _, n := range names {
 		blob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, n))
 		if err != nil {
 			return nil, err
 		}
 		if len(blob) > 0 {
-			snap, err := decodeSnapshot(blob, b.passFn)
+			if b.cfg.EncryptRemoteDB {
+				if !hasManifest {
+					return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest.json is missing")
+				}
+				if strings.TrimSpace(manifest.SnapshotSHA256) == "" {
+					return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
+				}
+			}
+			if hasManifest && strings.TrimSpace(manifest.SnapshotSHA256) != "" {
+				if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+					return nil, fmt.Errorf("ssh snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+				}
+			}
+			snap, err := decodeSnapshot(blob, b.cfg.EncryptRemoteDB, b.passFn)
 			if err != nil {
 				return nil, err
 			}
 			state.Snapshot = snap
+			foundSnap = true
 			break
+		}
+	}
+	if b.cfg.EncryptRemoteDB && !foundSnap {
+		plainBlob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, "cortex-snapshot.json"))
+		if err != nil {
+			return nil, err
+		}
+		if len(plainBlob) > 0 {
+			return nil, errors.New("refusing plaintext downgrade: sync.encrypt_remote_db is enabled but only cortex-snapshot.json exists remotely")
 		}
 	}
 
@@ -280,8 +339,20 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, err
 	}
 	if len(vaultBlob) > 0 {
+		if b.cfg.EncryptRemoteDB {
+			if !hasManifest {
+				return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest.json is missing")
+			}
+			if strings.TrimSpace(manifest.VaultSHA256) == "" {
+				return nil, errors.New("refusing remote vault.enc: sync.encrypt_remote_db is enabled but manifest vault_sha256 is empty")
+			}
+		}
+		actualHash := SHA256Hex(vaultBlob)
+		if hasManifest && strings.TrimSpace(manifest.VaultSHA256) != "" && actualHash != manifest.VaultSHA256 {
+			return nil, fmt.Errorf("ssh vault.enc SHA-256 mismatch: got %s, manifest expects %s", actualHash, manifest.VaultSHA256)
+		}
 		state.VaultBytes = vaultBlob
-		state.VaultHash = SHA256Hex(vaultBlob)
+		state.VaultHash = actualHash
 	}
 	return state, nil
 }

@@ -6,7 +6,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -278,15 +281,78 @@ func startTestSFTPServer(t *testing.T, rootDir string) (addr string, hostPub ssh
 
 // --- In-process Turso /v2/pipeline Mock Server ---
 
-type memTursoServer struct {
-	mu         sync.Mutex
+type memTursoSnapshot struct {
 	meta       map[string]string
-	vaultBlobs map[string][2]string // data_b64, sha256
-	syncBlobs  map[string]string    // payload_b64
+	vaultBlobs map[string][2]string
+	syncBlobs  map[string]string
 	entities   map[string][]hranaValue
 	aliases    map[string][]hranaValue
 	relations  map[string][]hranaValue
 	rules      map[string][]hranaValue
+}
+
+type memTursoServer struct {
+	mu          sync.Mutex
+	meta        map[string]string
+	vaultBlobs  map[string][2]string // data_b64, sha256
+	syncBlobs   map[string]string    // payload_b64
+	entities    map[string][]hranaValue
+	aliases     map[string][]hranaValue
+	relations   map[string][]hranaValue
+	rules       map[string][]hranaValue
+	sqlLog      []string
+	noMetaTable bool
+	txSnap      *memTursoSnapshot
+	nextBaton   int
+}
+
+func (m *memTursoServer) saveSnap() {
+	s := &memTursoSnapshot{
+		meta:       make(map[string]string, len(m.meta)),
+		vaultBlobs: make(map[string][2]string, len(m.vaultBlobs)),
+		syncBlobs:  make(map[string]string, len(m.syncBlobs)),
+		entities:   make(map[string][]hranaValue, len(m.entities)),
+		aliases:    make(map[string][]hranaValue, len(m.aliases)),
+		relations:  make(map[string][]hranaValue, len(m.relations)),
+		rules:      make(map[string][]hranaValue, len(m.rules)),
+	}
+	for k, v := range m.meta {
+		s.meta[k] = v
+	}
+	for k, v := range m.vaultBlobs {
+		s.vaultBlobs[k] = v
+	}
+	for k, v := range m.syncBlobs {
+		s.syncBlobs[k] = v
+	}
+	for k, v := range m.entities {
+		s.entities[k] = append([]hranaValue(nil), v...)
+	}
+	for k, v := range m.aliases {
+		s.aliases[k] = append([]hranaValue(nil), v...)
+	}
+	for k, v := range m.relations {
+		s.relations[k] = append([]hranaValue(nil), v...)
+	}
+	for k, v := range m.rules {
+		s.rules[k] = append([]hranaValue(nil), v...)
+	}
+	m.txSnap = s
+}
+
+func (m *memTursoServer) restoreSnap() {
+	if m.txSnap == nil {
+		return
+	}
+	s := m.txSnap
+	m.meta = s.meta
+	m.vaultBlobs = s.vaultBlobs
+	m.syncBlobs = s.syncBlobs
+	m.entities = s.entities
+	m.aliases = s.aliases
+	m.relations = s.relations
+	m.rules = s.rules
+	m.txSnap = nil
 }
 
 func newMemTursoServer() (*memTursoServer, *httptest.Server) {
@@ -313,54 +379,72 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 		defer m.mu.Unlock()
 
 		var results []hranaRespItem
+		closed := false
 		for _, item := range req.Requests {
 			if item.Type == "close" {
+				closed = true
 				results = append(results, hranaRespItem{Type: "ok"})
 				continue
 			}
 			sql := strings.TrimSpace(item.Stmt.SQL)
+			m.sqlLog = append(m.sqlLog, sql)
 			args := item.Stmt.Args
 			var rows [][]hranaValue
 			var stmtErr string
+			affected := 1
 			switch {
-			case sql == "BEGIN" || sql == "COMMIT":
+			case sql == "BEGIN" || sql == "BEGIN IMMEDIATE":
+				m.saveSnap()
+			case sql == "COMMIT":
+				m.txSnap = nil
+			case sql == "ROLLBACK":
+				m.restoreSnap()
 			case strings.HasPrefix(sql, "CREATE TABLE"):
 			case sql == "DELETE FROM relations":
 				m.relations = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?"):
+				eid := valStr(args[0])
+				for k, row := range m.relations {
+					if valStr(row[1]) == eid || valStr(row[3]) == eid {
+						delete(m.relations, k)
+					}
+				}
 			case sql == "DELETE FROM entity_aliases":
 				m.aliases = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM entity_aliases WHERE entity_id = ?"):
+				eid := valStr(args[0])
+				for k, row := range m.aliases {
+					if valStr(row[1]) == eid {
+						delete(m.aliases, k)
+					}
+				}
 			case sql == "DELETE FROM entities":
 				m.entities = map[string][]hranaValue{}
+			case strings.HasPrefix(sql, "DELETE FROM entities WHERE id = ?"):
+				delete(m.entities, valStr(args[0]))
 			case sql == "DELETE FROM rules":
 				m.rules = map[string][]hranaValue{}
-			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
-				m.meta["manifest"] = valStr(args[0])
-			case strings.Contains(sql, "UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?"):
-				affected := 0
-				if m.meta["manifest"] == valStr(args[1]) {
+			case strings.Contains(sql, "INSERT OR IGNORE INTO cortex_sync_meta"):
+				if _, exists := m.meta["manifest"]; exists {
+					affected = 0
+				} else {
 					m.meta["manifest"] = valStr(args[0])
 					affected = 1
 				}
-				results = append(results, hranaRespItem{
-					Type: "ok",
-					Response: &struct {
-						Type   string `json:"type"`
-						Result *struct {
-							Cols             []hranaCol     `json:"cols"`
-							Rows             [][]hranaValue `json:"rows"`
-							AffectedRowCount int            `json:"affected_row_count"`
-						} `json:"result"`
-					}{
-						Type: "execute",
-						Result: &struct {
-							Cols             []hranaCol     `json:"cols"`
-							Rows             [][]hranaValue `json:"rows"`
-							AffectedRowCount int            `json:"affected_row_count"`
-						}{AffectedRowCount: affected},
-					},
-				})
-				continue
+			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
+				m.meta["manifest"] = valStr(args[0])
+			case strings.Contains(sql, "UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?"):
+				if m.meta["manifest"] == valStr(args[1]) {
+					m.meta["manifest"] = valStr(args[0])
+					affected = 1
+				} else {
+					affected = 0
+				}
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
+				if m.noMetaTable {
+					stmtErr = "no such table: cortex_sync_meta"
+					break
+				}
 				if v, ok := m.meta["manifest"]; ok {
 					rows = [][]hranaValue{{textVal(v)}}
 				}
@@ -435,11 +519,16 @@ func newMemTursoServer() (*memTursoServer, *httptest.Server) {
 						Cols             []hranaCol     `json:"cols"`
 						Rows             [][]hranaValue `json:"rows"`
 						AffectedRowCount int            `json:"affected_row_count"`
-					}{Rows: rows, AffectedRowCount: 1},
+					}{Rows: rows, AffectedRowCount: affected},
 				},
 			})
 		}
-		_ = json.NewEncoder(w).Encode(hranaPipelineResp{Results: results})
+		out := hranaPipelineResp{Results: results}
+		if !closed {
+			m.nextBaton++
+			out.Baton = "baton-" + strconv.Itoa(m.nextBaton)
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	}))
 	return m, srv
 }
@@ -795,7 +884,7 @@ func TestCaseOnlyAndUnicodeEntityMergeAndStore(t *testing.T) {
 	defer func() { _ = cs.Close() }()
 	s1 := "upper"
 	s2 := "lower"
-	if _, err := cs.SetEntity(ctx, store.SetEntityInput{CanonicalName: "Ärger", Type: "note", Summary: &s1}); err != nil {
+	if _, err := cs.SetEntity(ctx, store.SetEntityInput{CanonicalName: "Ärger", Type: "note", Summary: &s1, Aliases: []string{"Ärger-Alias"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cs.SetEntity(ctx, store.SetEntityInput{CanonicalName: "ärger", Type: "note", Summary: &s2}); err != nil {
@@ -805,6 +894,12 @@ func TestCaseOnlyAndUnicodeEntityMergeAndStore(t *testing.T) {
 	if err != nil || len(ents) != 1 || ents[0].Summary != "lower" {
 		t.Fatalf("expected single Unicode case-folded entity, got %+v (err=%v)", ents, err)
 	}
+	if got, err := cs.GetEntity(ctx, "ärger-alias"); err != nil || got.Entity.ID != ents[0].ID {
+		t.Fatalf("expected lowercase non-ASCII alias lookup to succeed, got (%+v, %v)", got, err)
+	}
+	if got, err := cs.GetEntity(ctx, "ÄRGER-ALIAS"); err != nil || got.Entity.ID != ents[0].ID {
+		t.Fatalf("expected uppercase non-ASCII alias lookup to succeed, got (%+v, %v)", got, err)
+	}
 }
 
 func TestOptimisticPushConflictDetection(t *testing.T) {
@@ -812,7 +907,7 @@ func TestOptimisticPushConflictDetection(t *testing.T) {
 	snap := &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_A"}
 
 	t.Run("s3_412", func(t *testing.T) {
-		_, s3Srv := newMemS3Server()
+		s3Mem, s3Srv := newMemS3Server()
 		defer s3Srv.Close()
 		t.Setenv("CORTEX_S3_ACCESS_KEY", "AKIAIOSFODNN7EXAMPLE")
 		t.Setenv("CORTEX_S3_SECRET_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
@@ -827,19 +922,53 @@ func TestOptimisticPushConflictDetection(t *testing.T) {
 		cfg.S3UsePathStyle = true
 		be := NewS3Backend(cfg, nil)
 
-		if err := be.ConditionalPush(ctx, snap, nil, &RemoteState{}); err != nil {
+		vaultA := []byte("CRTXV1-vault-A")
+		if err := be.ConditionalPush(ctx, snap, vaultA, &RemoteState{}); err != nil {
 			t.Fatalf("initial push: %v", err)
 		}
 		stale, err := be.Pull(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Concurrent writer updates remote manifest.
-		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, nil); err != nil {
+		// Concurrent writer updates remote manifest and content-addressed blobs.
+		snapB := &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}
+		vaultB := []byte("CRTXV1-vault-B")
+		if err := be.Push(ctx, snapB, vaultB); err != nil {
 			t.Fatal(err)
 		}
-		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+		s3Mem.mu.Lock()
+		winnerManifestBytes := append([]byte(nil), s3Mem.objects["/bkt/lock/manifest.json"]...)
+		var winnerManifest Manifest
+		if err := json.Unmarshal(winnerManifestBytes, &winnerManifest); err != nil {
+			s3Mem.mu.Unlock()
+			t.Fatal(err)
+		}
+		winnerSnapBytes := append([]byte(nil), s3Mem.objects["/bkt/lock/"+winnerManifest.SnapshotKey]...)
+		winnerVaultBytes := append([]byte(nil), s3Mem.objects["/bkt/lock/"+winnerManifest.VaultKey]...)
+		s3Mem.mu.Unlock()
+
+		// Losing writer attempts ConditionalPush with stale ETag.
+		loserVault := []byte("CRTXV1-vault-LOSER")
+		loserSnap := &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_LOSER"}
+		if err := be.ConditionalPush(ctx, loserSnap, loserVault, stale); !errors.Is(err, ErrSyncConflict) {
 			t.Fatalf("expected ErrSyncConflict on stale ETag, got %v", err)
+		}
+
+		// Winner's manifest, snapshot blob, and vault blob must remain intact.
+		s3Mem.mu.Lock()
+		gotManifest := s3Mem.objects["/bkt/lock/manifest.json"]
+		gotSnap := s3Mem.objects["/bkt/lock/"+winnerManifest.SnapshotKey]
+		gotVault := s3Mem.objects["/bkt/lock/"+winnerManifest.VaultKey]
+		s3Mem.mu.Unlock()
+		if !bytes.Equal(gotManifest, winnerManifestBytes) || !bytes.Equal(gotSnap, winnerSnapBytes) || !bytes.Equal(gotVault, winnerVaultBytes) {
+			t.Fatal("winner S3 manifest or content-addressed blobs mutated after 412 conflict")
+		}
+		pulled, err := be.Pull(ctx)
+		if err != nil {
+			t.Fatalf("pull after 412 conflict failed: %v", err)
+		}
+		if pulled.Snapshot == nil || pulled.Snapshot.DeviceID != "DEV_B" || !bytes.Equal(pulled.VaultBytes, vaultB) {
+			t.Fatalf("unexpected winner state after 412 conflict: %+v", pulled)
 		}
 	})
 
@@ -886,8 +1015,8 @@ func TestOptimisticPushConflictDetection(t *testing.T) {
 		}
 	})
 
-	t.Run("turso_cas", func(t *testing.T) {
-		_, tursoSrv := newMemTursoServer()
+	t.Run("turso_cas_plaintext", func(t *testing.T) {
+		tursoMem, tursoSrv := newMemTursoServer()
 		defer tursoSrv.Close()
 		cfg := config.DefaultConfig().Sync
 		cfg.Backend = "turso"
@@ -895,7 +1024,12 @@ func TestOptimisticPushConflictDetection(t *testing.T) {
 		cfg.TursoURL = tursoSrv.URL
 		be := NewTursoBackend(cfg, nil)
 
-		if err := be.ConditionalPush(ctx, snap, nil, &RemoteState{}); err != nil {
+		now := store.NowUTC()
+		snapA := &SyncSnapshot{
+			SchemaVersion: 1, ExportedAt: now, DeviceID: "DEV_A",
+			Entities: []store.Entity{{ID: "EA", CanonicalName: "a", Type: "host", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_A", CreatedAt: now, UpdatedAt: now}},
+		}
+		if err := be.ConditionalPush(ctx, snapA, []byte("CRTXV1-vA"), &RemoteState{}); err != nil {
 			t.Fatalf("initial turso push: %v", err)
 		}
 		stale, err := be.Pull(ctx)
@@ -903,11 +1037,489 @@ func TestOptimisticPushConflictDetection(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(5 * time.Millisecond)
-		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, nil); err != nil {
+		snapB := &SyncSnapshot{
+			SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B",
+			Entities: []store.Entity{{ID: "EB", CanonicalName: "b", Type: "host", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_B", CreatedAt: now, UpdatedAt: now}},
+			Rules:    []store.Rule{{ID: "RB", Category: "general", Title: "tb", Content: "cb", Scope: "global", Confidence: 1, Source: "user_direct", Status: "active", DeviceID: "DEV_B", CreatedAt: now, UpdatedAt: now}},
+		}
+		vaultB := []byte("CRTXV1-vB")
+		if err := be.Push(ctx, snapB, vaultB); err != nil {
 			t.Fatal(err)
 		}
-		if err := be.ConditionalPush(ctx, snap, nil, stale); !errors.Is(err, ErrSyncConflict) {
+		tursoMem.mu.Lock()
+		winManifest := tursoMem.meta["manifest"]
+		winVault := tursoMem.vaultBlobs["primary"]
+		tursoMem.sqlLog = nil
+		tursoMem.mu.Unlock()
+
+		snapLoser := &SyncSnapshot{
+			SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_LOSER",
+			Entities: []store.Entity{{ID: "EL", CanonicalName: "loser", Type: "host", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_LOSER", CreatedAt: now, UpdatedAt: now}},
+			Rules:    []store.Rule{{ID: "RL", Category: "general", Title: "tl", Content: "cl", Scope: "global", Confidence: 1, Source: "user_direct", Status: "active", DeviceID: "DEV_LOSER", CreatedAt: now, UpdatedAt: now}},
+		}
+		if err := be.ConditionalPush(ctx, snapLoser, []byte("CRTXV1-vL"), stale); !errors.Is(err, ErrSyncConflict) {
 			t.Fatalf("expected ErrSyncConflict on stale Turso manifest, got %v", err)
 		}
+		tursoMem.mu.Lock()
+		sawRollback := false
+		for _, s := range tursoMem.sqlLog {
+			if s == "ROLLBACK" {
+				sawRollback = true
+			}
+		}
+		_, hasLoserEnt := tursoMem.entities["EL"]
+		_, hasLoserRule := tursoMem.rules["RL"]
+		gotManifest := tursoMem.meta["manifest"]
+		gotVault := tursoMem.vaultBlobs["primary"]
+		tursoMem.mu.Unlock()
+		if !sawRollback || hasLoserEnt || hasLoserRule || gotManifest != winManifest || gotVault != winVault {
+			t.Fatalf("Turso plaintext state mutated on conflict: rollback=%v loserEnt=%v loserRule=%v manifestMatch=%v vaultMatch=%v",
+				sawRollback, hasLoserEnt, hasLoserRule, gotManifest == winManifest, gotVault == winVault)
+		}
 	})
+
+	t.Run("turso_cas_encrypted", func(t *testing.T) {
+		tursoMem, tursoSrv := newMemTursoServer()
+		defer tursoSrv.Close()
+		passFn := testPassFn("turso-cas-enc-pw")
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "turso"
+		cfg.EncryptRemoteDB = true
+		cfg.TursoURL = tursoSrv.URL
+		be := NewTursoBackend(cfg, passFn)
+
+		if err := be.ConditionalPush(ctx, snap, []byte("CRTXV1-evA"), &RemoteState{}); err != nil {
+			t.Fatalf("initial encrypted turso push: %v", err)
+		}
+		stale, err := be.Pull(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if err := be.Push(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_B"}, []byte("CRTXV1-evB")); err != nil {
+			t.Fatal(err)
+		}
+		tursoMem.mu.Lock()
+		winManifest := tursoMem.meta["manifest"]
+		winSyncBlob := tursoMem.syncBlobs["primary"]
+		winVault := tursoMem.vaultBlobs["primary"]
+		tursoMem.sqlLog = nil
+		tursoMem.mu.Unlock()
+
+		if err := be.ConditionalPush(ctx, &SyncSnapshot{SchemaVersion: 1, ExportedAt: store.NowUTC(), DeviceID: "DEV_LOSER"}, []byte("CRTXV1-evL"), stale); !errors.Is(err, ErrSyncConflict) {
+			t.Fatalf("expected ErrSyncConflict on stale encrypted Turso manifest, got %v", err)
+		}
+		tursoMem.mu.Lock()
+		sawRollback := false
+		for _, s := range tursoMem.sqlLog {
+			if s == "ROLLBACK" {
+				sawRollback = true
+			}
+		}
+		gotManifest := tursoMem.meta["manifest"]
+		gotSyncBlob := tursoMem.syncBlobs["primary"]
+		gotVault := tursoMem.vaultBlobs["primary"]
+		tursoMem.mu.Unlock()
+		if !sawRollback || gotManifest != winManifest || gotSyncBlob != winSyncBlob || gotVault != winVault {
+			t.Fatalf("Turso encrypted state mutated on conflict: rollback=%v manifestMatch=%v syncMatch=%v vaultMatch=%v",
+				sawRollback, gotManifest == winManifest, gotSyncBlob == winSyncBlob, gotVault == winVault)
+		}
+	})
+}
+
+func TestSyncPullRejectsPlaintextDowngradeAndHashMismatch(t *testing.T) {
+	ctx := context.Background()
+	sharedPW := "integrity-test-pw"
+	passFn := testPassFn(sharedPW)
+
+	snap := &SyncSnapshot{
+		SchemaVersion: SnapshotSchemaVersion,
+		ExportedAt:    store.NowUTC(),
+		DeviceID:      "DEV_A",
+	}
+	encSnap, err := encodeSnapshot(snap, true, passFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainSnap, err := encodeSnapshot(snap, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validVault := []byte("CRTXV1-mock-vault-bytes")
+
+	t.Run("s3", func(t *testing.T) {
+		s3Mem, s3Srv := newMemS3Server()
+		defer s3Srv.Close()
+		t.Setenv("CORTEX_S3_ACCESS_KEY", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("CORTEX_S3_SECRET_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "s3"
+		cfg.EncryptRemoteDB = true
+		cfg.S3Endpoint = s3Srv.URL
+		cfg.S3Bucket = "bkt"
+		cfg.S3Region = "us-east-1"
+		cfg.S3Prefix = "sec"
+		cfg.S3UsePathStyle = true
+		be := NewS3Backend(cfg, passFn)
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Only cortex-snapshot.json exists remotely
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.json"] = plainSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "plaintext downgrade") {
+			t.Fatalf("expected plaintext downgrade rejection, got %v", err)
+		}
+
+		// 3. Snapshot SHA-256 mismatch
+		delete(s3Mem.objects, "/bkt/sec/cortex-snapshot.json")
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: strings.Repeat("0", 64)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot SHA-256 mismatch, got %v", err)
+		}
+
+		// 4. Vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap), VaultSHA256: strings.Repeat("a", 64)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/vault.enc"] = validVault
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault.enc SHA-256 mismatch") {
+			t.Fatalf("expected vault SHA-256 mismatch, got %v", err)
+		}
+
+		// 5. Plaintext JSON disguised inside cortex-snapshot.enc with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(plainSnap), VaultSHA256: SHA256Hex(validVault)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = plainSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 6. Missing manifest with encrypted snapshot present
+		delete(s3Mem.objects, "/bkt/sec/manifest.json")
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 7. Missing manifest with vault.enc present
+		delete(s3Mem.objects, "/bkt/sec/cortex-snapshot.enc")
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 9. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
+
+	t.Run("ssh", func(t *testing.T) {
+		sftpRoot := t.TempDir()
+		sshAddr, hostPub, clientSigner := startTestSFTPServer(t, sftpRoot)
+		host, portStr, _ := net.SplitHostPort(sshAddr)
+		sshPort, _ := strconv.Atoi(portStr)
+		remoteDir := filepath.Join(sftpRoot, "sec")
+		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "ssh"
+		cfg.EncryptRemoteDB = true
+		cfg.SSHHost = host
+		cfg.SSHPort = sshPort
+		cfg.SSHUser = "tester"
+		cfg.SSHRemoteDir = "sec"
+		be := NewSSHBackend(cfg, passFn)
+		be.HostKeyCallback = ssh.FixedHostKey(hostPub)
+		be.AuthMethods = []ssh.AuthMethod{ssh.PublicKeys(clientSigner)}
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Only cortex-snapshot.json exists remotely
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.json"), plainSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "plaintext downgrade") {
+			t.Fatalf("expected plaintext downgrade rejection, got %v", err)
+		}
+
+		// 3. Snapshot SHA-256 mismatch
+		_ = os.Remove(filepath.Join(remoteDir, "cortex-snapshot.json"))
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: strings.Repeat("0", 64)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot SHA-256 mismatch, got %v", err)
+		}
+
+		// 4. Vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap), VaultSHA256: strings.Repeat("b", 64)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "vault.enc"), validVault, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault.enc SHA-256 mismatch") {
+			t.Fatalf("expected vault SHA-256 mismatch, got %v", err)
+		}
+
+		// 5. Plaintext JSON disguised inside cortex-snapshot.enc with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(plainSnap), VaultSHA256: SHA256Hex(validVault)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), plainSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 6. Missing manifest with encrypted snapshot present
+		_ = os.Remove(filepath.Join(remoteDir, "manifest.json"))
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 7. Missing manifest with vault.enc present
+		_ = os.Remove(filepath.Join(remoteDir, "cortex-snapshot.enc"))
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 9. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
+
+	t.Run("turso", func(t *testing.T) {
+		tursoMem, tursoSrv := newMemTursoServer()
+		defer tursoSrv.Close()
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "turso"
+		cfg.EncryptRemoteDB = true
+		cfg.TursoURL = tursoSrv.URL
+		be := NewTursoBackend(cfg, passFn)
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		tursoMem.meta["manifest"] = string(mBytes)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Stored sha256 column mismatch on vault blob
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), strings.Repeat("c", 64)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "stored sha256") {
+			t.Fatalf("expected stored sha256 mismatch, got %v", err)
+		}
+
+		// 3. Empty stored sha256 column on vault blob
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), ""}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "stored sha256 is empty") {
+			t.Fatalf("expected empty stored sha256 rejection, got %v", err)
+		}
+
+		// 4. Manifest vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: strings.Repeat("d", 64)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), SHA256Hex(validVault)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "against manifest") {
+			t.Fatalf("expected manifest vault sha256 mismatch, got %v", err)
+		}
+
+		// 5. Snapshot SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault), SnapshotSHA256: strings.Repeat("e", 64)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(encSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot sha256 mismatch, got %v", err)
+		}
+
+		// 6. Plaintext JSON disguised inside cortex_sync_blobs with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault), SnapshotSHA256: SHA256Hex(plainSnap)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(plainSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 7. Missing manifest with vault blob present
+		delete(tursoMem.meta, "manifest")
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(encSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Missing manifest with encrypted snapshot present
+		delete(tursoMem.vaultBlobs, "primary")
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 9. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		tursoMem.meta["manifest"] = string(mBytes)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 10. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), SHA256Hex(validVault)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
+}
+
+func TestSSHEncryptedKeyPassphraseAndTursoReadOnlyStatusAndUpserts(t *testing.T) {
+	// 1. Encrypted PEM private key decrypted via CORTEX_SSH_KEY_PASSPHRASE.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalECPrivateKey(ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	//nolint:staticcheck // testing legacy encrypted PEM block handling supported by x/crypto/ssh.
+	block, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", der, []byte("ssh-key-pass"), x509.PEMCipherAES256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(block)
+
+	t.Setenv("CORTEX_SSH_KEY_PASSPHRASE", "")
+	if _, err := parseSSHPrivateKey(pemBytes); err == nil {
+		t.Fatal("expected error for encrypted SSH key without passphrase")
+	}
+	t.Setenv("CORTEX_SSH_KEY_PASSPHRASE", "ssh-key-pass")
+	if _, err := parseSSHPrivateKey(pemBytes); err != nil {
+		t.Fatalf("expected encrypted SSH key parsed with CORTEX_SSH_KEY_PASSPHRASE, got %v", err)
+	}
+
+	// 2. Turso Status() performs zero CREATE TABLE DDL and handles missing table cleanly.
+	ctx := context.Background()
+	tursoMem, tursoSrv := newMemTursoServer()
+	defer tursoSrv.Close()
+	tursoMem.noMetaTable = true
+
+	cfg := config.DefaultConfig().Sync
+	cfg.Backend = "turso"
+	cfg.EncryptRemoteDB = false
+	cfg.TursoURL = tursoSrv.URL
+	be := NewTursoBackend(cfg, nil)
+
+	st, err := be.Status(ctx)
+	if err != nil || !st.Reachable || st.HasRemote {
+		t.Fatalf("Turso Status on missing table = (%+v, %v)", st, err)
+	}
+	tursoMem.mu.Lock()
+	for _, stmt := range tursoMem.sqlLog {
+		if strings.HasPrefix(stmt, "CREATE TABLE") {
+			tursoMem.mu.Unlock()
+			t.Fatalf("Turso Status() executed DDL statement: %s", stmt)
+		}
+	}
+	tursoMem.noMetaTable = false
+	tursoMem.sqlLog = nil
+	tursoMem.mu.Unlock()
+
+	// 3. Turso plaintext Push() does not execute full-table DELETE wipes.
+	snap := &SyncSnapshot{
+		SchemaVersion: 1,
+		ExportedAt:    store.NowUTC(),
+		DeviceID:      "DEV_A",
+		Entities: []store.Entity{
+			{ID: "E1", CanonicalName: "host-1", Type: "host", Attributes: map[string]string{}, Confidence: 1, Source: "user_direct", DeviceID: "DEV_A", CreatedAt: store.NowUTC(), UpdatedAt: store.NowUTC()},
+		},
+	}
+	if err := be.Push(ctx, snap, nil); err != nil {
+		t.Fatalf("Turso plaintext Push: %v", err)
+	}
+	tursoMem.mu.Lock()
+	for _, stmt := range tursoMem.sqlLog {
+		if stmt == "DELETE FROM entities" || stmt == "DELETE FROM entity_aliases" || stmt == "DELETE FROM relations" || stmt == "DELETE FROM rules" {
+			tursoMem.mu.Unlock()
+			t.Fatalf("Turso plaintext Push() issued full-table wipe: %s", stmt)
+		}
+	}
+	tursoMem.mu.Unlock()
+}
+
+func TestTursoRejectsNonLoopbackHTTPWithBearerToken(t *testing.T) {
+	t.Setenv("CORTEX_TURSO_TOKEN", "secret-turso-token")
+
+	cfgRemote := config.DefaultConfig().Sync
+	cfgRemote.Backend = "turso"
+	cfgRemote.TursoURL = "http://db.example.com:8080"
+	cfgRemote.TursoAuthTokenEnv = "CORTEX_TURSO_TOKEN"
+	if _, _, err := NewTursoBackend(cfgRemote, nil).endpoint(); err == nil || !strings.Contains(err.Error(), "plaintext HTTP") {
+		t.Fatalf("expected plaintext HTTP rejection for non-loopback host, got %v", err)
+	}
+
+	cfgLoopback := cfgRemote
+	cfgLoopback.TursoURL = "http://127.0.0.1:8080"
+	if _, _, err := NewTursoBackend(cfgLoopback, nil).endpoint(); err != nil {
+		t.Fatalf("expected loopback HTTP to remain allowed, got %v", err)
+	}
+
+	cfgLocalhost := cfgRemote
+	cfgLocalhost.TursoURL = "http://localhost:8080"
+	if _, _, err := NewTursoBackend(cfgLocalhost, nil).endpoint(); err != nil {
+		t.Fatalf("expected localhost HTTP to remain allowed, got %v", err)
+	}
 }

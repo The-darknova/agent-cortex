@@ -531,6 +531,16 @@ func TestPhase2BlackBoxAcceptance(t *testing.T) {
 		if strings.Contains(res.Stdout, "SPOOFED") {
 			t.Fatalf("relative ./sh spoof executed!")
 		}
+
+		// Prepending spoofDir to caller PATH MUST also be blocked with exit 3.
+		hijackEnv := append(append([]string(nil), env...), "PATH="+spoofDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		res = h.runWith("", hijackEnv, "", "exec", "--env", "TOK={{secret:sh_only}}", "--", "sh")
+		if res.Code != 3 {
+			t.Fatalf("expected exit 3 for PATH-hijacked sh, got %d (stdout=%q stderr=%q)", res.Code, res.Stdout, res.Stderr)
+		}
+		if strings.Contains(res.Stdout, "SPOOFED") {
+			t.Fatalf("PATH-hijacked sh executed!")
+		}
 	})
 
 	t.Run("TargetEntityAndStdinSecretDelivery", func(t *testing.T) {
@@ -563,6 +573,15 @@ func TestPhase2BlackBoxAcceptance(t *testing.T) {
 		want := "target=prod-db|summary=Primary Postgres cluster|stdin_len=37|stdin=[REDACTED:db_pw]"
 		if strings.TrimSpace(res.Stdout) != want {
 			t.Fatalf("unexpected stdin-echo output:\n got: %q\nwant: %q", strings.TrimSpace(res.Stdout), want)
+		}
+
+		// When --stdin-secret is omitted, piped parent stdin passes straight through to the child.
+		res = h.runWith("", env, "piped payload from parent\n", "exec", "--", helperBin, "stdin-echo")
+		if res.Code != 0 {
+			t.Fatalf("exec stdin passthrough failed (code=%d): %s", res.Code, res.Stderr)
+		}
+		if !strings.Contains(res.Stdout, "stdin=piped payload from parent") {
+			t.Fatalf("expected piped parent stdin in child output, got %q", res.Stdout)
 		}
 	})
 }
