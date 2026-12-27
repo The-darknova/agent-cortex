@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 
+	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/spf13/cobra"
 )
 
@@ -25,6 +26,13 @@ func newVersionCmd(app *App) *cobra.Command {
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("compact") && cmd.Flags().Changed("json") {
 				return NewExitError(2, "--compact and --json are mutually exclusive")
+			}
+			// Best-effort config load so core.output_default is honored without failing if config is missing.
+			if cfgPath, explicit, err := config.ResolveConfigPath(app.ConfigFlag); err == nil {
+				if cfg, lerr := config.LoadOrDefault(cfgPath, explicit); lerr == nil {
+					app.ConfigPath = cfgPath
+					app.Cfg = cfg
+				}
 			}
 			app.resolveOutputMode(cmd)
 			return nil
