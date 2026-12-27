@@ -2,8 +2,7 @@ class AgentCortex < Formula
   desc "Local-first shared knowledge factory, zero-exposure secrets broker, and multi-PC sync CLI for AI agents"
   homepage "https://github.com/The-darknova/agent-cortex"
   url "https://github.com/The-darknova/agent-cortex/archive/refs/tags/v0.1.0.tar.gz"
-  # Replace with the release tarball checksum before publishing to a Homebrew tap.
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "72ad0223745442b79ff0911de16c01f569e1096661ea1fc03b368f9e3ba4ae71"
   license "MIT"
 
   depends_on "go" => :build

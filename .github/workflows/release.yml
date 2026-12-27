@@ -24,6 +24,9 @@ jobs:
       - name: Run full check
         run: make check
 
+      - name: Verify packaging recipe parity
+        run: bash packaging/scripts/check-packaging.sh --strict-checksums
+
   build:
     needs: test
     runs-on: ubuntu-latest
@@ -84,11 +87,37 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate release-matched packaging recipes
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+          TARBALL="${WORK_DIR}/agent-cortex-${VERSION}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 2 -o "${TARBALL}" \
+            "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
+          tar -tzf "${TARBALL}" "agent-cortex-${VERSION}/go.mod" >/dev/null
+          SOURCE_SHA256="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          STAGE_DIR="${WORK_DIR}/stage"
+          mkdir -p "${STAGE_DIR}"
+          cp -r packaging "${STAGE_DIR}/packaging"
+          bash packaging/scripts/check-packaging.sh \
+            --update-checksum "${TAG}" "${SOURCE_SHA256}" \
+            --strict-checksums --root "${STAGE_DIR}"
+          tar -C "${STAGE_DIR}/packaging" -czf "artifacts/agent-cortex_${TAG}_packaging.tar.gz" \
+            aur/PKGBUILD aur/.SRCINFO homebrew/agent-cortex.rb
 
       - name: Generate SHA256SUMS
         run: |
