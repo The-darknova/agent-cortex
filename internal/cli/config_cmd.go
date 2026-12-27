@@ -44,6 +44,7 @@ func newConfigCmd(app *App) *cobra.Command {
 					"pipeline.scheduler_backend=%s\n"+
 					"secrets.unlock_method=%s\n"+
 					"secrets.scrub_encodings=%s\n"+
+					"secrets.audit_log=%t\n"+
 					"sync.backend=%s\n"+
 					"sync.auto_sync_on_digest=%t\n"+
 					"sync.encrypt_remote_db=%t\n",
@@ -63,6 +64,7 @@ func newConfigCmd(app *App) *cobra.Command {
 				c.Pipeline.SchedulerBackend,
 				c.Secrets.UnlockMethod,
 				strings.Join(c.Secrets.ScrubEncodings, ","),
+				c.Secrets.AuditLog,
 				c.Sync.Backend,
 				c.Sync.AutoSyncOnDigest,
 				c.Sync.EncryptRemoteDB,

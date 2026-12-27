@@ -53,6 +53,7 @@ type PipelineConfig struct {
 type SecretsConfig struct {
 	UnlockMethod   string   `toml:"unlock_method" json:"unlock_method"`
 	ScrubEncodings []string `toml:"scrub_encodings" json:"scrub_encodings"`
+	AuditLog       bool     `toml:"audit_log" json:"audit_log"`
 }
 
 type SyncConfig struct {
@@ -105,6 +106,7 @@ func DefaultConfig() *Config {
 		Secrets: SecretsConfig{
 			UnlockMethod:   "os_keyring",
 			ScrubEncodings: []string{"raw", "base64", "hex", "url"},
+			AuditLog:       false,
 		},
 		Sync: SyncConfig{
 			Backend:           "ssh",
