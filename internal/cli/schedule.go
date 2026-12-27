@@ -16,6 +16,7 @@ func newScheduleCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "schedule",
 		Short: "Install, uninstall, or check periodic digest scheduling",
+		RunE:  parentSubcommandRunE,
 	}
 
 	installCmd := &cobra.Command{

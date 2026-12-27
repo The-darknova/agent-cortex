@@ -56,6 +56,7 @@ func newSyncCmd(app *App) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "sync",
 		Short: "Synchronize curated knowledge and ciphertext vault across PCs",
+		RunE:  parentSubcommandRunE,
 	}
 
 	pushCmd := &cobra.Command{
