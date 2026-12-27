@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -358,15 +359,33 @@ func TestAliasGuardRuleAndIngestDedupeAndANSIStrip(t *testing.T) {
 	}
 	defer func() { _ = ss.Close() }()
 
-	// 1. Alias steal rejected unless ForceAliases is true.
-	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "jena", Type: "host", Aliases: []string{"10.45.0.21"}}); err != nil {
+	// 1. Alias steal rejected (exact, ASCII case-variant, Unicode case-variant) unless ForceAliases is true.
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "jena", Type: "host", Aliases: []string{"10.45.0.21", "Prod-Box", "Ärger-Box"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"10.45.0.21"}}); err == nil || !strings.Contains(err.Error(), "already assigned") {
 		t.Fatalf("expected alias steal rejection, got %v", err)
 	}
-	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"10.45.0.21"}, ForceAliases: true}); err != nil {
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"prod-box"}}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected ASCII case-insensitive alias steal rejection, got %v", err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"ärger-box"}}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected Unicode case-insensitive alias steal rejection, got %v", err)
+	}
+	if _, err := cs.SetEntity(ctx, SetEntityInput{CanonicalName: "k3s-edge", Type: "cluster", Aliases: []string{"10.45.0.21", "prod-box"}, ForceAliases: true}); err != nil {
 		t.Fatalf("expected ForceAliases=true to succeed, got %v", err)
+	}
+	if owner, err := cs.GetEntity(ctx, "Prod-Box"); err != nil || owner.Entity.CanonicalName != "k3s-edge" {
+		t.Fatalf("expected Prod-Box to resolve to k3s-edge after forced case-variant reassignment, got (%+v, %v)", owner, err)
+	}
+	if jena, err := cs.GetEntity(ctx, "jena"); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, a := range jena.Aliases {
+			if strings.EqualFold(a, "Prod-Box") {
+				t.Fatalf("expected old case-variant alias Prod-Box removed from jena, got %+v", jena.Aliases)
+			}
+		}
 	}
 
 	// 2. Duplicate AddRule returns existing active rule unless AllowDuplicate is true.
@@ -383,8 +402,12 @@ func TestAliasGuardRuleAndIngestDedupeAndANSIStrip(t *testing.T) {
 		t.Fatalf("expected AllowDuplicate=true to insert new row, got (%+v, %v)", r3, err)
 	}
 
-	// 3. IngestChunks strips ANSI escapes, stays append-only by default (for Stage 1 digest dedup),
-	//    supports deduplicate=true on ingest, and deduplicates hits inside SearchLog.
+	// 3. IngestChunks strips ANSI escapes (including CSI private-mode and ST-terminated OSC),
+	//    stays append-only by default (for Stage 1 digest dedup), supports deduplicate=true,
+	//    and deduplicates hits inside SearchLog.
+	if got := StripANSI("\x1b[?25lhello\x1b]0;title\x1b\\ world\x1b[?25h"); got != "hello world" {
+		t.Fatalf("StripANSI private/ST OSC failed: got %q", got)
+	}
 	first, err := ss.IngestChunks(ctx, "sess-hygiene", "claude-code", "/repo", []ChunkInput{
 		{Role: "tool", Content: "\x1b[31mERROR\x1b[0m: connect refused 10.45.0.21:5432"},
 	})
@@ -415,5 +438,107 @@ func TestAliasGuardRuleAndIngestDedupeAndANSIStrip(t *testing.T) {
 	sliced, err := ss.SliceLog(ctx, first[0].ID, 0)
 	if err != nil || len(sliced) != 1 || strings.Contains(sliced[0].Content, "\x1b") {
 		t.Fatalf("SliceLog ANSI check failed: (%+v, %v)", sliced, err)
+	}
+}
+
+func TestRelationsCRUDAndTombstone(t *testing.T) {
+	ctx := context.Background()
+	cs, err := OpenCortex(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	_, _ = cs.SetEntity(ctx, SetEntityInput{CanonicalName: "app-api", Type: "service", Aliases: []string{"api"}})
+	_, _ = cs.SetEntity(ctx, SetEntityInput{CanonicalName: "pg-main", Type: "database", Aliases: []string{"db"}})
+
+	// Self-loop rejected.
+	if _, err := cs.AddRelation(ctx, AddRelationInput{From: "api", RelationType: "depends_on", To: "app-api"}); err == nil {
+		t.Fatal("expected self-loop rejection")
+	}
+
+	// Add via aliases and verify upsert idempotency on same edge.
+	r1, err := cs.AddRelation(ctx, AddRelationInput{From: "api", RelationType: "depends_on", To: "db", Metadata: map[string]any{"port": "5432"}})
+	if err != nil {
+		t.Fatalf("AddRelation: %v", err)
+	}
+	r2, err := cs.AddRelation(ctx, AddRelationInput{From: "app-api", RelationType: "depends_on", To: "pg-main", Metadata: map[string]any{"port": "5433"}})
+	if err != nil || r2.ID != r1.ID || r2.Metadata["port"] != "5433" {
+		t.Fatalf("expected upsert on identical edge, got (%+v, %v)", r2, err)
+	}
+
+	list, err := cs.ListRelations(ctx, "db", "depends_on")
+	if err != nil || len(list) != 1 || list[0].FromEntityName != "app-api" || list[0].ToEntityName != "pg-main" {
+		t.Fatalf("ListRelations = (%+v, %v)", list, err)
+	}
+
+	if err := cs.DeleteRelation(ctx, r1.ID); err != nil {
+		t.Fatalf("DeleteRelation: %v", err)
+	}
+	if err := cs.DeleteRelation(ctx, r1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on second delete, got %v", err)
+	}
+	if after, err := cs.ListRelations(ctx, "", ""); err != nil || len(after) != 0 {
+		t.Fatalf("expected 0 active relations after delete, got (%+v, %v)", after, err)
+	}
+}
+
+func TestListUnprocessedChunksFIFOAndIntraSessionSort(t *testing.T) {
+	ctx := context.Background()
+	ss, err := OpenStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Insert older session "z-beta-old" (2 turns) and newer session "a-alpha-new" (2 turns).
+	oldChunks, err := ss.IngestChunks(ctx, "z-beta-old", "claude-code", "/repo", []ChunkInput{
+		{TurnIndex: 1, Role: "user", Content: "old turn 1"},
+		{TurnIndex: 2, Role: "assistant", Content: "old turn 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newChunks, err := ss.IngestChunks(ctx, "a-alpha-new", "claude-code", "/repo", []ChunkInput{
+		{TurnIndex: 1, Role: "user", Content: "new turn 1"},
+		{TurnIndex: 2, Role: "assistant", Content: "new turn 2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Set explicit timestamps so z-beta-old is strictly older than a-alpha-new.
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T01:00:00.000000Z' WHERE id = ?`, oldChunks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T01:00:01.000000Z' WHERE id = ?`, oldChunks[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T05:00:00.000000Z' WHERE id = ?`, newChunks[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ss.DB().Exec(`UPDATE chunks SET created_at = '2026-01-01T05:00:01.000000Z' WHERE id = ?`, newChunks[1].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// With limit=2, oldest session z-beta-old must be selected instead of alphabetically earlier a-alpha-new.
+	batch2, err := ss.ListUnprocessedChunks(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch2) != 2 || batch2[0].SessionID != "z-beta-old" || batch2[1].SessionID != "z-beta-old" {
+		t.Fatalf("expected FIFO z-beta-old chunks, got %+v", batch2)
+	}
+	if batch2[0].TurnIndex != 1 || batch2[1].TurnIndex != 2 {
+		t.Fatalf("expected intra-session turn order 1,2, got %d,%d", batch2[0].TurnIndex, batch2[1].TurnIndex)
+	}
+
+	// With limit=4, returned batch is sorted by (session_id, turn_index).
+	batch4, err := ss.ListUnprocessedChunks(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch4) != 4 || batch4[0].SessionID != "a-alpha-new" || batch4[2].SessionID != "z-beta-old" {
+		t.Fatalf("expected intra-session grouping sort on full batch, got %+v", batch4)
 	}
 }

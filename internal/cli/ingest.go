@@ -45,8 +45,17 @@ func newIngestCmd(app *App) *cobra.Command {
 			if strings.TrimSpace(sessionFlag) == "" {
 				return NewExitError(2, "--session is required")
 			}
-			if stdinFlag == (strings.TrimSpace(fileFlag) != "") {
+			hasFile := strings.TrimSpace(fileFlag) != ""
+			if stdinFlag && hasFile {
 				return NewExitError(2, "exactly one of --stdin or --file must be specified")
+			}
+			useStdin := stdinFlag
+			if !stdinFlag && !hasFile {
+				if isPipedStdin(app.Stdin) {
+					useStdin = true
+				} else {
+					return NewExitError(2, "exactly one of --stdin or --file must be specified")
+				}
 			}
 			switch roleFlag {
 			case "user", "assistant", "tool":
@@ -62,7 +71,7 @@ func newIngestCmd(app *App) *cobra.Command {
 
 			var raw []byte
 			var err error
-			if stdinFlag {
+			if useStdin {
 				raw, err = io.ReadAll(app.Stdin)
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
@@ -74,7 +83,7 @@ func newIngestCmd(app *App) *cobra.Command {
 				}
 			}
 
-			inputs, err := parseIngestInputs(raw, stdinFlag, roleFlag, toolFlag, exitCodePtr)
+			inputs, err := parseIngestInputs(raw, useStdin, roleFlag, toolFlag, exitCodePtr)
 			if err != nil {
 				return WrapExitError(2, err)
 			}
@@ -222,6 +231,19 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		})
 	}
 	return inputs, nil
+}
+
+func isPipedStdin(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	mode := info.Mode()
+	return mode&os.ModeNamedPipe != 0 || mode.IsRegular()
 }
 
 func isStructuredTurnLine(line string) bool {

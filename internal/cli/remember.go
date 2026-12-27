@@ -32,6 +32,12 @@ func newRememberCmd(app *App) *cobra.Command {
 			default:
 				return NewExitError(2, fmt.Sprintf("invalid --type %q (expected entity|preference|constraint|playbook)", typeFlag))
 			}
+			if typeFlag == "entity" && cmd.Flags().Changed("scope") {
+				return NewExitError(2, "--scope applies only to rule types (preference|constraint|playbook), not --type entity")
+			}
+			if typeFlag != "entity" && cmd.Flags().Changed("attr") {
+				return NewExitError(2, "--attr applies only to --type entity")
+			}
 
 			attrs, err := parseAttrs(attrFlags)
 			if err != nil {

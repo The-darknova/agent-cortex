@@ -200,6 +200,7 @@ type accTursoMock struct {
 	aliases    map[string][]accHranaValue
 	relations  map[string][]accHranaValue
 	rules      map[string][]accHranaValue
+	txSnapMeta map[string]string
 }
 
 func (m *accTursoMock) reset() {
@@ -243,6 +244,7 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 			return
 		}
 		var req struct {
+			Baton    string `json:"baton"`
 			Requests []struct {
 				Type string `json:"type"`
 				Stmt *struct {
@@ -260,8 +262,10 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 		defer m.mu.Unlock()
 
 		var results []map[string]any
+		closed := false
 		for _, item := range req.Requests {
 			if item.Type == "close" {
+				closed = true
 				results = append(results, map[string]any{"type": "ok"})
 				continue
 			}
@@ -269,18 +273,61 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 			args := item.Stmt.Args
 			var rows [][]accHranaValue
 			var stmtErr string
+			affected := 1
 			switch {
-			case strings.HasPrefix(sql, "CREATE TABLE"), sql == "BEGIN", sql == "COMMIT", sql == "ROLLBACK":
+			case strings.HasPrefix(sql, "CREATE TABLE"):
+			case sql == "BEGIN" || sql == "BEGIN IMMEDIATE":
+				m.txSnapMeta = make(map[string]string, len(m.meta))
+				for k, v := range m.meta {
+					m.txSnapMeta[k] = v
+				}
+			case sql == "COMMIT":
+				m.txSnapMeta = nil
+			case sql == "ROLLBACK":
+				if m.txSnapMeta != nil {
+					m.meta = m.txSnapMeta
+					m.txSnapMeta = nil
+				}
 			case sql == "DELETE FROM entities":
 				m.entities = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM entities WHERE id = ?"):
+				delete(m.entities, accValStr(args[0]))
 			case sql == "DELETE FROM entity_aliases":
 				m.aliases = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM entity_aliases WHERE entity_id = ?"):
+				eid := accValStr(args[0])
+				for k, row := range m.aliases {
+					if accValStr(row[1]) == eid {
+						delete(m.aliases, k)
+					}
+				}
 			case sql == "DELETE FROM relations":
 				m.relations = make(map[string][]accHranaValue)
+			case strings.HasPrefix(sql, "DELETE FROM relations WHERE from_entity_id = ? OR to_entity_id = ?"):
+				eid := accValStr(args[0])
+				for k, row := range m.relations {
+					if accValStr(row[1]) == eid || accValStr(row[3]) == eid {
+						delete(m.relations, k)
+					}
+				}
 			case sql == "DELETE FROM rules":
 				m.rules = make(map[string][]accHranaValue)
+			case strings.Contains(sql, "INSERT OR IGNORE INTO cortex_sync_meta"):
+				if _, exists := m.meta["manifest"]; exists {
+					affected = 0
+				} else {
+					m.meta["manifest"] = accValStr(args[0])
+					affected = 1
+				}
 			case strings.Contains(sql, "INSERT INTO cortex_sync_meta"):
 				m.meta["manifest"] = accValStr(args[0])
+			case strings.Contains(sql, "UPDATE cortex_sync_meta SET value = ? WHERE key = 'manifest' AND value = ?"):
+				if m.meta["manifest"] == accValStr(args[1]) {
+					m.meta["manifest"] = accValStr(args[0])
+					affected = 1
+				} else {
+					affected = 0
+				}
 			case strings.Contains(sql, "SELECT value FROM cortex_sync_meta"):
 				if v, ok := m.meta["manifest"]; ok {
 					rows = [][]accHranaValue{{{Type: "text", Value: v}}}
@@ -348,13 +395,18 @@ func startAcceptanceTursoServer(t *testing.T, wantToken string) (*accTursoMock, 
 				"response": map[string]any{
 					"type": "execute",
 					"result": map[string]any{
-						"cols": []any{},
-						"rows": rows,
+						"cols":               []any{},
+						"rows":               rows,
+						"affected_row_count": affected,
 					},
 				},
 			})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+		respObj := map[string]any{"results": results}
+		if !closed {
+			respObj["baton"] = "acc-baton-1"
+		}
+		_ = json.NewEncoder(w).Encode(respObj)
 	}))
 	t.Cleanup(srv.Close)
 	return m, srv
