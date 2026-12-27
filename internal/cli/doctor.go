@@ -100,6 +100,9 @@ func newDoctorCmd(app *App) *cobra.Command {
 
 func checkDoctorConfig(app *App) DoctorCheck {
 	if _, err := os.Stat(app.ConfigPath); errors.Is(err, os.ErrNotExist) {
+		if app.ConfigExp {
+			return DoctorCheck{Name: "config", Status: "fail", Detail: fmt.Sprintf("explicit config file not found: %s", app.ConfigPath)}
+		}
 		return DoctorCheck{Name: "config", Status: "warn", Detail: fmt.Sprintf("missing %s (using defaults)", app.ConfigPath)}
 	} else if err != nil {
 		return DoctorCheck{Name: "config", Status: "fail", Detail: fmt.Sprintf("stat %s: %v", app.ConfigPath, err)}
@@ -180,15 +183,16 @@ func checkDoctorVault(app *App) DoctorCheck {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: err.Error()}
 	}
 
-	f, err := os.Open(vaultPath)
+	blob, err := os.ReadFile(vaultPath)
 	if err != nil {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: err.Error()}
 	}
-	header := make([]byte, len(vault.MagicHeader))
-	n, rerr := f.Read(header)
-	_ = f.Close()
-	if rerr != nil || n != len(vault.MagicHeader) || !bytes.Equal(header, []byte(vault.MagicHeader)) {
+	if len(blob) < len(vault.MagicHeader) || !bytes.Equal(blob[:len(vault.MagicHeader)], []byte(vault.MagicHeader)) {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: "invalid CRTXV1 envelope header"}
+	}
+	minSize := vault.HeaderSize + 16
+	if len(blob) < minSize {
+		return DoctorCheck{Name: "vault", Status: "fail", Detail: fmt.Sprintf("truncated CRTXV1 envelope (%d bytes, minimum %d)", len(blob), minSize)}
 	}
 
 	warnings := []string{}
@@ -199,7 +203,12 @@ func checkDoctorVault(app *App) DoctorCheck {
 	if perr != nil {
 		warnings = append(warnings, "passphrase requires interactive prompt")
 	} else {
+		plaintext, derr := vault.EnvelopeDecrypt(blob, pw)
 		clear(pw)
+		if derr != nil {
+			return DoctorCheck{Name: "vault", Status: "fail", Detail: fmt.Sprintf("silent unlock failed: %v", derr)}
+		}
+		clear(plaintext)
 	}
 	if len(warnings) > 0 {
 		return DoctorCheck{Name: "vault", Status: "warn", Detail: strings.Join(warnings, "; ")}
