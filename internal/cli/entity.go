@@ -44,10 +44,12 @@ func newEntityCmd(app *App) *cobra.Command {
 	}
 
 	var (
-		setType    string
-		setSummary string
-		setAttrs   []string
-		setAliases []string
+		setType          string
+		setSummary       string
+		setAttrs         []string
+		setUnsetAttrs    []string
+		setAliases       []string
+		setRemoveAliases []string
 	)
 	setCmd := &cobra.Command{
 		Use:   "set <name>",
@@ -74,12 +76,14 @@ func newEntityCmd(app *App) *cobra.Command {
 			defer func() { _ = cs.Close() }()
 
 			detail, err := cs.SetEntity(cmd.Context(), store.SetEntityInput{
-				CanonicalName: args[0],
-				Type:          setType,
-				Summary:       sumPtr,
-				Attributes:    attrs,
-				Aliases:       setAliases,
-				Source:        "user_direct",
+				CanonicalName:   args[0],
+				Type:            setType,
+				Summary:         sumPtr,
+				Attributes:      attrs,
+				UnsetAttributes: setUnsetAttrs,
+				Aliases:         setAliases,
+				RemoveAliases:   setRemoveAliases,
+				Source:          "user_direct",
 			})
 			if err != nil {
 				return WrapExitError(1, err)
@@ -93,7 +97,9 @@ func newEntityCmd(app *App) *cobra.Command {
 	setCmd.Flags().StringVar(&setType, "type", "", "Entity type")
 	setCmd.Flags().StringVar(&setSummary, "summary", "", "Entity summary")
 	setCmd.Flags().StringArrayVar(&setAttrs, "attr", nil, "Attribute k=v")
+	setCmd.Flags().StringArrayVar(&setUnsetAttrs, "unset-attr", nil, "Remove an attribute by key")
 	setCmd.Flags().StringArrayVar(&setAliases, "alias", nil, "Alias for this entity")
+	setCmd.Flags().StringArrayVar(&setRemoveAliases, "remove-alias", nil, "Soft-delete an alias from this entity")
 
 	var listType string
 	listCmd := &cobra.Command{

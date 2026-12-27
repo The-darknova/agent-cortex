@@ -46,6 +46,7 @@ type DigestResult struct {
 	PurgedExpired     int      `json:"purged_expired"`
 	DryRun            bool     `json:"dry_run"`
 	AutoSynced        bool     `json:"auto_synced"`
+	AutoSyncWarning   string   `json:"auto_sync_warning,omitempty"`
 	Plan              []string `json:"plan,omitempty"`
 }
 
@@ -150,11 +151,17 @@ func RunDigest(ctx context.Context, cfg *config.Config, cs *store.CortexStore, s
 	// Optional non-fatal auto-sync after Stage 4 commits locally.
 	if cfg.Sync.AutoSyncOnDigest {
 		if !isSyncConfigured(cfg.Sync) {
-			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not configured", cfg.Sync.Backend)
+			msg := fmt.Sprintf("auto-sync skipped: sync backend %q not configured", cfg.Sync.Backend)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else if opts.AutoSync == nil {
-			warnStderr(opts.Stderr, "auto-sync skipped: sync backend %q not attached", cfg.Sync.Backend)
+			msg := fmt.Sprintf("auto-sync skipped: sync backend %q not attached", cfg.Sync.Backend)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else if syncErr := opts.AutoSync(ctx); syncErr != nil {
-			warnStderr(opts.Stderr, "auto-sync warning (local digest kept): %v", syncErr)
+			msg := fmt.Sprintf("auto-sync warning (local digest kept): %v", syncErr)
+			res.AutoSyncWarning = msg
+			warnStderr(opts.Stderr, "%s", msg)
 		} else {
 			res.AutoSynced = true
 		}
