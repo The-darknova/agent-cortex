@@ -109,8 +109,8 @@ func DefaultConfig() *Config {
 			AuditLog:       false,
 		},
 		Sync: SyncConfig{
-			Backend:           "ssh",
-			AutoSyncOnDigest:  true,
+			Backend:           "none",
+			AutoSyncOnDigest:  false,
 			EncryptRemoteDB:   true,
 			SSHHost:           "",
 			SSHPort:           22,

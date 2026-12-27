@@ -250,7 +250,9 @@ func TestDigestDedupRecoveryHintsConflictsAtomicityAndTTLPurge(t *testing.T) {
 		t.Fatalf("dry-run mutated cortex.db")
 	}
 
-	// 5. Real digest run
+	// 5. Real digest run (explicitly enable unconfigured ssh auto-sync to verify non-fatal warning)
+	cfg.Sync.Backend = "ssh"
+	cfg.Sync.AutoSyncOnDigest = true
 	var warnBuf bytes.Buffer
 	res, err := RunDigest(ctx, cfg, cs, ss, DigestOptions{Worker: goodWorker, Stderr: &warnBuf})
 	if err != nil {
