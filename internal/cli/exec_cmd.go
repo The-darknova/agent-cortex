@@ -24,6 +24,9 @@ func newExecCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "exec [--target <entity>] [--env VAR={{secret:key}}]... [--stdin-secret <key>] -- <cmd> [args...]",
 		Short: "Execute a child command with brokered secret injection and scrubbed output",
+		Long: "Execute a child command with brokered secret injection and scrubbed output.\n\n" +
+			"When --target is supplied, each injected secret must have scope \"global\" or match the target entity's canonical name or alias (exit 3 on mismatch).\n" +
+			"Exit codes: the child process exit code is passed through unchanged once spawned; note that child exit codes 2 and 3 overlap with Cortex pre-exec errors (2 = usage/validation, 3 = policy/auth denial).",
 		Args:  UsageArgs(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
@@ -35,6 +38,11 @@ func newExecCmd(app *App) *cobra.Command {
 				app.Cfg.Sync.TursoAuthTokenEnv,
 			}
 
+			auditLogPath := ""
+			if app.Cfg.Secrets.AuditLog {
+				auditLogPath = filepath.Join(app.Cfg.Core.DataDir, "exec_audit.jsonl")
+			}
+
 			code, err := execproxy.Run(cmd.Context(), execproxy.Options{
 				Cmd:               args,
 				TargetEntity:      targetFlag,
@@ -42,6 +50,7 @@ func newExecCmd(app *App) *cobra.Command {
 				StdinSecret:       stdinSecretFlag,
 				ScrubEncodings:    app.Cfg.Secrets.ScrubEncodings,
 				CredentialEnvVars: credVars,
+				AuditLogPath:      auditLogPath,
 				OpenCortex: func() (*store.CortexStore, error) {
 					return app.OpenCortex()
 				},

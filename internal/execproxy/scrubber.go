@@ -32,6 +32,14 @@ type ScrubWriter struct {
 	patterns []scrubPattern
 	maxLen   int
 	buf      []byte
+	redacted bool
+}
+
+// Redacted reports whether any secret pattern was replaced by this writer.
+func (w *ScrubWriter) Redacted() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.redacted
 }
 
 // NewScrubWriter constructs a streaming ScrubWriter for the given secrets and encodings.
@@ -232,6 +240,7 @@ func (w *ScrubWriter) Write(p []byte) (int, error) {
 			if bytes.HasPrefix(w.buf[i:], pat.needle) {
 				out = append(out, pat.replacement...)
 				i += len(pat.needle)
+				w.redacted = true
 				matched = true
 				break
 			}
@@ -270,6 +279,7 @@ func (w *ScrubWriter) Flush() error {
 			if bytes.HasPrefix(w.buf[i:], pat.needle) {
 				out = append(out, pat.replacement...)
 				i += len(pat.needle)
+				w.redacted = true
 				matched = true
 				break
 			}
