@@ -12,11 +12,11 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 | `internal/cli/` | Cobra commands, `--compact`/`--json` formatters, and acceptance tests |
 | `internal/config/` | TOML config schema (`~/.config/cortex/config.toml`), defaults, and validation |
 | `internal/store/` | Pure-Go SQLite (`modernc.org/sqlite`) layers for `cortex.db` and `staging.db`, migrations, and FTS5 |
-| `internal/vault/` | `CRTXV1` Argon2id + AES-256-GCM vault, keyring/TTY/clipboard handling, and LWW merge |
+| `internal/vault/` | `CRTXV1` Argon2id + AES-256-GCM vault, keyring/TTY/clipboard handling |
 | `internal/execproxy/` | Brokered child-process runner (`cortex exec`), canonical `allowed_bins`, and streaming multi-encoding scrubber |
 | `internal/pipeline/` | 4-stage consolidation (`digest`), `gemini`/`openai`/`ollama` HTTP workers, review queue, and scheduler |
-| `internal/sync/` | `SyncBackend` (`ssh`, `s3`, `turso`), encrypted remote DB transport, and row-level LWW merge with tombstones |
-| `internal/harness/` | Post-turn hook generators and installers (`claude-code`, `gemini-cli`, `codex`, `generic`) |
+| `internal/sync/` | `SyncBackend` (`ssh`, `s3`, `turso`), encrypted remote DB transport, vault LWW merge (`vault_merge.go`), and row-level LWW merge with tombstones |
+| `internal/harness/` | Post-turn hook generators and installers (`claude-code`, `gemini-cli`, `codex`, `generic`), plus `watcher.go` (`log_watcher`) |
 | `skills/SKILL.md` | Universal agent shim (must stay strictly under 200 tokens) |
 | `.agents/` | Project-local agent rules (`.agents/rules/`) and installable skill (`.agents/skills/agent-cortex/`) |
 | `docs/` | Engineering specification (`SPEC.md`), roadmap (`ROADMAP.md`), and ADRs (`docs/adr/`) |
@@ -27,7 +27,7 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 
 ## Toolchain & Commands
 
-- **Go**: Go 1.23+ (module currently targets `go 1.26.0`) with pure-Go SQLite (`modernc.org/sqlite`). Always keep builds CGO-free (`CGO_ENABLED=0`).
+- **Go**: Go 1.26+ (`go.mod` targets `go 1.26.0`) with pure-Go SQLite (`modernc.org/sqlite`). Always keep builds CGO-free (`CGO_ENABLED=0`).
 - **Build & Verify**:
   - `make check` - Run lint (`go vet`), race tests, static tests, and static build
   - `make build` - Compile static `bin/cortex` (`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`)

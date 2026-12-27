@@ -273,3 +273,38 @@ func TestVaultErrorMessagesAndDotEnvEscapes(t *testing.T) {
 		t.Fatalf("wrong passphrase error misleadingly claimed no passphrase available: %v", err)
 	}
 }
+
+func TestOpenWarnsOnPermissiveVaultMode(t *testing.T) {
+	t.Setenv("CORTEX_PASSPHRASE", "mode-warn-pw")
+	vaultPath := filepath.Join(t.TempDir(), "vault.enc")
+
+	v, err := Open(vaultPath, "DEV1", PassphraseOptions{
+		UnlockMethod:    "passphrase",
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+
+	if err := os.Chmod(vaultPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf bytes.Buffer
+	v2, err := Open(vaultPath, "DEV1", PassphraseOptions{
+		UnlockMethod: "passphrase",
+		WarnWriter:   &warnBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2.Close()
+
+	if !strings.Contains(warnBuf.String(), "0644") || !strings.Contains(warnBuf.String(), "chmod 600") {
+		t.Fatalf("expected permission warning for 0644 vault.enc, got %q", warnBuf.String())
+	}
+}

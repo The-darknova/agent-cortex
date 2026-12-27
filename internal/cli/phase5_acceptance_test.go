@@ -106,11 +106,23 @@ func TestPhase5BlackBoxAcceptance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		skillText := string(skillBytes)
-		skillWordEst := int(math.Ceil(float64(len(strings.Fields(skillText))) * 1.35))
-		skillCharEst := int(math.Ceil(float64(len(skillText)) / 4.0))
-		if skillWordEst >= 200 || skillCharEst >= 200 {
-			t.Fatalf("skills/SKILL.md exceeded 200 tokens (wordEst=%d, charEst=%d)", skillWordEst, skillCharEst)
+		agentSkillBytes, err := os.ReadFile(filepath.Join(repoRoot, ".agents", "skills", "agent-cortex", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("missing .agents/skills/agent-cortex/SKILL.md: %v", err)
+		}
+		if string(skillBytes) != string(agentSkillBytes) {
+			t.Fatalf("skills/SKILL.md and .agents/skills/agent-cortex/SKILL.md diverged")
+		}
+		for _, path := range []string{"skills/SKILL.md", ".agents/skills/agent-cortex/SKILL.md"} {
+			text := string(skillBytes)
+			if strings.Contains(text, "—") {
+				t.Fatalf("%s contains forbidden em-dash", path)
+			}
+			wordEst := int(math.Ceil(float64(len(strings.Fields(text))) * 1.35))
+			charEst := int(math.Ceil(float64(len(text)) / 4.0))
+			if wordEst >= 200 || charEst >= 200 {
+				t.Fatalf("%s exceeded 200 tokens (wordEst=%d, charEst=%d)", path, wordEst, charEst)
+			}
 		}
 
 		h := newAcceptanceHarness(t, cortexBin)

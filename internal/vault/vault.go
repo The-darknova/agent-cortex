@@ -56,7 +56,7 @@ type Vault struct {
 	payload    *VaultPayload
 }
 
-// ValidateKey enforces SPEC.md §3.2 key format (`^[A-Za-z0-9_.-]+$`).
+// ValidateKey enforces docs/SPEC.md §3.3 key format (`^[A-Za-z0-9_.-]+$`).
 func ValidateKey(key string) error {
 	if !keyPattern.MatchString(key) {
 		return fmt.Errorf("invalid secret key %q: must match ^[A-Za-z0-9_.-]+$", key)
@@ -74,6 +74,13 @@ func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
 	exists := statErr == nil && !info.IsDir()
 	if !exists && !opts.CreateIfMissing {
 		return nil, fmt.Errorf("vault %q: %w", path, os.ErrNotExist)
+	}
+	if exists && info.Mode().Perm()&0o077 != 0 {
+		warnW := opts.WarnWriter
+		if warnW == nil {
+			warnW = os.Stderr
+		}
+		_, _ = fmt.Fprintf(warnW, "warning: vault %q has overly permissive mode %04o; run chmod 600 %q\n", path, info.Mode().Perm(), path)
 	}
 
 	if !exists {
