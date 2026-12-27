@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -687,6 +688,304 @@ func TestTursoPlaintextPushCanonicalNameCollision(t *testing.T) {
 	if err != nil || got.Entity.ID != "E_NEW" || got.Entity.Summary != "new summary" {
 		t.Fatalf("PC A converged entity = (%+v, %v)", got, err)
 	}
+}
+
+func TestSyncPullRejectsPlaintextDowngradeAndHashMismatch(t *testing.T) {
+	ctx := context.Background()
+	sharedPW := "integrity-test-pw"
+	passFn := testPassFn(sharedPW)
+
+	snap := &SyncSnapshot{
+		SchemaVersion: SnapshotSchemaVersion,
+		ExportedAt:    store.NowUTC(),
+		DeviceID:      "DEV_A",
+	}
+	encSnap, err := encodeSnapshot(snap, true, passFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainSnap, err := encodeSnapshot(snap, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validVault := []byte("CRTXV1-mock-vault-bytes")
+
+	t.Run("s3", func(t *testing.T) {
+		s3Mem, s3Srv := newMemS3Server()
+		defer s3Srv.Close()
+		t.Setenv("CORTEX_S3_ACCESS_KEY", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("CORTEX_S3_SECRET_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "s3"
+		cfg.EncryptRemoteDB = true
+		cfg.S3Endpoint = s3Srv.URL
+		cfg.S3Bucket = "bkt"
+		cfg.S3Region = "us-east-1"
+		cfg.S3Prefix = "sec"
+		cfg.S3UsePathStyle = true
+		be := NewS3Backend(cfg, passFn)
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Only cortex-snapshot.json exists remotely
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.json"] = plainSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "plaintext downgrade") {
+			t.Fatalf("expected plaintext downgrade rejection, got %v", err)
+		}
+
+		// 3. Snapshot SHA-256 mismatch
+		delete(s3Mem.objects, "/bkt/sec/cortex-snapshot.json")
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: strings.Repeat("0", 64)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot SHA-256 mismatch, got %v", err)
+		}
+
+		// 4. Vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap), VaultSHA256: strings.Repeat("a", 64)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/vault.enc"] = validVault
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault.enc SHA-256 mismatch") {
+			t.Fatalf("expected vault SHA-256 mismatch, got %v", err)
+		}
+
+		// 5. Plaintext JSON disguised inside cortex-snapshot.enc with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(plainSnap), VaultSHA256: SHA256Hex(validVault)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = plainSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 6. Missing manifest with encrypted snapshot present
+		delete(s3Mem.objects, "/bkt/sec/manifest.json")
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 7. Missing manifest with vault.enc present
+		delete(s3Mem.objects, "/bkt/sec/cortex-snapshot.enc")
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		s3Mem.objects["/bkt/sec/cortex-snapshot.enc"] = encSnap
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 9. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		s3Mem.objects["/bkt/sec/manifest.json"] = mBytes
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
+
+	t.Run("ssh", func(t *testing.T) {
+		sftpRoot := t.TempDir()
+		sshAddr, hostPub, clientSigner := startTestSFTPServer(t, sftpRoot)
+		host, portStr, _ := net.SplitHostPort(sshAddr)
+		sshPort, _ := strconv.Atoi(portStr)
+		remoteDir := filepath.Join(sftpRoot, "sec")
+		if err := os.MkdirAll(remoteDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "ssh"
+		cfg.EncryptRemoteDB = true
+		cfg.SSHHost = host
+		cfg.SSHPort = sshPort
+		cfg.SSHUser = "tester"
+		cfg.SSHRemoteDir = "sec"
+		be := NewSSHBackend(cfg, passFn)
+		be.HostKeyCallback = ssh.FixedHostKey(hostPub)
+		be.AuthMethods = []ssh.AuthMethod{ssh.PublicKeys(clientSigner)}
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Only cortex-snapshot.json exists remotely
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.json"), plainSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "plaintext downgrade") {
+			t.Fatalf("expected plaintext downgrade rejection, got %v", err)
+		}
+
+		// 3. Snapshot SHA-256 mismatch
+		_ = os.Remove(filepath.Join(remoteDir, "cortex-snapshot.json"))
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: strings.Repeat("0", 64)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot SHA-256 mismatch, got %v", err)
+		}
+
+		// 4. Vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap), VaultSHA256: strings.Repeat("b", 64)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "vault.enc"), validVault, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault.enc SHA-256 mismatch") {
+			t.Fatalf("expected vault SHA-256 mismatch, got %v", err)
+		}
+
+		// 5. Plaintext JSON disguised inside cortex-snapshot.enc with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(plainSnap), VaultSHA256: SHA256Hex(validVault)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), plainSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 6. Missing manifest with encrypted snapshot present
+		_ = os.Remove(filepath.Join(remoteDir, "manifest.json"))
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 7. Missing manifest with vault.enc present
+		_ = os.Remove(filepath.Join(remoteDir, "cortex-snapshot.enc"))
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		_ = os.WriteFile(filepath.Join(remoteDir, "cortex-snapshot.enc"), encSnap, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 9. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		_ = os.WriteFile(filepath.Join(remoteDir, "manifest.json"), mBytes, 0o600)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
+
+	t.Run("turso", func(t *testing.T) {
+		tursoMem, tursoSrv := newMemTursoServer()
+		defer tursoSrv.Close()
+
+		cfg := config.DefaultConfig().Sync
+		cfg.Backend = "turso"
+		cfg.EncryptRemoteDB = true
+		cfg.TursoURL = tursoSrv.URL
+		be := NewTursoBackend(cfg, passFn)
+
+		// 0. Completely empty remote succeeds
+		st, err := be.Pull(ctx)
+		if err != nil || st.Snapshot != nil || len(st.VaultBytes) != 0 {
+			t.Fatalf("expected empty remote pull to succeed, got (%+v, %v)", st, err)
+		}
+
+		// 1. manifest.encrypted == false rejected
+		mBytes, _ := json.Marshal(Manifest{SchemaVersion: 1, Encrypted: false})
+		tursoMem.meta["manifest"] = string(mBytes)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.encrypted is false") {
+			t.Fatalf("expected manifest.encrypted rejection, got %v", err)
+		}
+
+		// 2. Stored sha256 column mismatch on vault blob
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), strings.Repeat("c", 64)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "stored sha256") {
+			t.Fatalf("expected stored sha256 mismatch, got %v", err)
+		}
+
+		// 3. Empty stored sha256 column on vault blob
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), ""}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "stored sha256 is empty") {
+			t.Fatalf("expected empty stored sha256 rejection, got %v", err)
+		}
+
+		// 4. Manifest vault SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: strings.Repeat("d", 64)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), SHA256Hex(validVault)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "against manifest") {
+			t.Fatalf("expected manifest vault sha256 mismatch, got %v", err)
+		}
+
+		// 5. Snapshot SHA-256 mismatch
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault), SnapshotSHA256: strings.Repeat("e", 64)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(encSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256 mismatch") {
+			t.Fatalf("expected snapshot sha256 mismatch, got %v", err)
+		}
+
+		// 6. Plaintext JSON disguised inside cortex_sync_blobs with forged manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, VaultSHA256: SHA256Hex(validVault), SnapshotSHA256: SHA256Hex(plainSnap)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(plainSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "lacks CRTXV1 envelope") {
+			t.Fatalf("expected CRTXV1 envelope rejection for disguised plaintext, got %v", err)
+		}
+
+		// 7. Missing manifest with vault blob present
+		delete(tursoMem.meta, "manifest")
+		tursoMem.syncBlobs["primary"] = base64.StdEncoding.EncodeToString(encSnap)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for vault.enc, got %v", err)
+		}
+
+		// 8. Missing manifest with encrypted snapshot present
+		delete(tursoMem.vaultBlobs, "primary")
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "manifest.json is missing") {
+			t.Fatalf("expected missing manifest rejection for snapshot, got %v", err)
+		}
+
+		// 9. Empty snapshot_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true})
+		tursoMem.meta["manifest"] = string(mBytes)
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "snapshot_sha256 is empty") {
+			t.Fatalf("expected empty snapshot_sha256 rejection, got %v", err)
+		}
+
+		// 10. Empty vault_sha256 in manifest
+		mBytes, _ = json.Marshal(Manifest{SchemaVersion: 1, Encrypted: true, SnapshotSHA256: SHA256Hex(encSnap)})
+		tursoMem.meta["manifest"] = string(mBytes)
+		tursoMem.vaultBlobs["primary"] = [2]string{base64.StdEncoding.EncodeToString(validVault), SHA256Hex(validVault)}
+		if _, err := be.Pull(ctx); err == nil || !strings.Contains(err.Error(), "vault_sha256 is empty") {
+			t.Fatalf("expected empty vault_sha256 rejection, got %v", err)
+		}
+	})
 }
 
 func TestSSHEncryptedKeyPassphraseAndTursoReadOnlyStatusAndUpserts(t *testing.T) {

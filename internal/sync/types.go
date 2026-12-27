@@ -98,12 +98,16 @@ func encodeSnapshot(snap *SyncSnapshot, encrypt bool, passFn PassphraseProvider)
 	return vault.EnvelopeEncrypt(raw, pw)
 }
 
-func decodeSnapshot(blob []byte, passFn PassphraseProvider) (*SyncSnapshot, error) {
+func decodeSnapshot(blob []byte, requireEncrypted bool, passFn PassphraseProvider) (*SyncSnapshot, error) {
 	if len(blob) == 0 {
 		return nil, nil
 	}
 	raw := blob
-	if bytes.HasPrefix(blob, []byte(vault.MagicHeader)) {
+	isEncrypted := bytes.HasPrefix(blob, []byte(vault.MagicHeader))
+	if requireEncrypted && !isEncrypted {
+		return nil, errors.New("refusing unencrypted remote snapshot payload: sync.encrypt_remote_db is enabled but payload lacks CRTXV1 envelope")
+	}
+	if isEncrypted {
 		if passFn == nil {
 			return nil, errors.New("remote snapshot is encrypted but no passphrase provider available")
 		}
