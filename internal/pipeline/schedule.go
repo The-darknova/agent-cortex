@@ -639,6 +639,7 @@ func (b *LaunchdBackend) Install(ctx context.Context, schedule, execPath, config
 	if _, stderr, err := b.Runner.Run(ctx, "", "launchctl", "load", "-w", plistPath); err != nil {
 		if hadPrev {
 			_ = writeFileAtomicMode(plistPath, prev, 0o600)
+			_, _, _ = b.Runner.Run(ctx, "", "launchctl", "load", "-w", plistPath)
 		} else {
 			_ = os.Remove(plistPath)
 		}

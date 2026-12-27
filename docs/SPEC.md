@@ -184,6 +184,7 @@ watch_poll_seconds = 2
 [pipeline]
 schedule = "0 */6 * * *"
 staging_ttl_hours = 72
+purge_only_processed = false
 worker_provider = "gemini"
 worker_model = "gemini-2.5-flash"
 worker_api_key_env = "CORTEX_LLM_KEY"
@@ -191,7 +192,7 @@ worker_base_url = ""
 auto_merge_confidence = 0.85
 self_improve = true
 max_chunks_per_digest = 200
-scheduler_backend = "auto"
+scheduler_backend = "auto" # auto, systemd, cron, launchd
 
 [secrets]
 unlock_method = "os_keyring"

@@ -247,13 +247,19 @@ func checkDoctorLLM(ctx context.Context, app *App, checkRemote bool) DoctorCheck
 			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(pctx, http.MethodGet, probeURL, nil)
-			if err == nil {
+			if err != nil {
+				status = "warn"
+				notes = append(notes, fmt.Sprintf("invalid remote probe URL: %v", err))
+			} else {
 				resp, rerr := http.DefaultClient.Do(req)
 				if rerr != nil {
 					status = "warn"
 					notes = append(notes, fmt.Sprintf("remote probe failed: %v", rerr))
 				} else {
 					_ = resp.Body.Close()
+					if resp.StatusCode >= 400 {
+						status = "warn"
+					}
 					notes = append(notes, fmt.Sprintf("remote HTTP %d", resp.StatusCode))
 				}
 			}

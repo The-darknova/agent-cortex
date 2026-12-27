@@ -10,11 +10,12 @@ import (
 )
 
 type fakeLaunchctlRunner struct {
-	calls     []string
-	loadErr   error
-	listErr   error
-	listOut   string
-	unloadErr error
+	calls        []string
+	loadErr      error
+	loadErrQueue []error
+	listErr      error
+	listOut      string
+	unloadErr    error
 }
 
 func (f *fakeLaunchctlRunner) Run(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
@@ -22,6 +23,14 @@ func (f *fakeLaunchctlRunner) Run(ctx context.Context, stdin, name string, args 
 	if name == "launchctl" && len(args) > 0 {
 		switch args[0] {
 		case "load":
+			if len(f.loadErrQueue) > 0 {
+				err := f.loadErrQueue[0]
+				f.loadErrQueue = f.loadErrQueue[1:]
+				if err != nil {
+					return "", "load failed", err
+				}
+				return "", "", nil
+			}
 			return "", "load failed", f.loadErr
 		case "unload":
 			return "", "", f.unloadErr
@@ -110,5 +119,54 @@ func TestLaunchdBackendInstallStatusUninstallAndRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(plistPath); !os.IsNotExist(err) {
 		t.Fatalf("expected rollback to remove plist on load failure")
+	}
+}
+
+func TestLaunchdBackendUpdateRollbackReloadsPreviousPlist(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	runner := &fakeLaunchctlRunner{}
+	be, err := ResolveSchedulerBackend(ctx, "launchd", runner, home)
+	if err != nil {
+		t.Fatalf("ResolveSchedulerBackend(launchd): %v", err)
+	}
+
+	// Initial install succeeds.
+	if err := be.Install(ctx, "0 */6 * * *", "/usr/local/bin/cortex", "/tmp/config.toml"); err != nil {
+		t.Fatalf("initial Install: %v", err)
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", launchdLabel+".plist")
+	origPlist, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Update fails to load the new plist; rollback restores and reloads the previous plist.
+	runner.calls = nil
+	runner.loadErrQueue = []error{errors.New("exit 1"), nil}
+	if err := be.Install(ctx, "0 */3 * * *", "/usr/local/bin/cortex", "/tmp/config.toml"); err == nil {
+		t.Fatalf("expected error on update launchctl load failure")
+	}
+
+	afterPlist, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterPlist) != string(origPlist) {
+		t.Fatalf("plist after rollback does not match original:\ngot:\n%s\nwant:\n%s", string(afterPlist), string(origPlist))
+	}
+
+	wantCalls := []string{
+		"launchctl unload " + plistPath,
+		"launchctl load -w " + plistPath,
+		"launchctl load -w " + plistPath,
+	}
+	if len(runner.calls) != len(wantCalls) {
+		t.Fatalf("runner.calls = %v, want %v", runner.calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if runner.calls[i] != wantCalls[i] {
+			t.Fatalf("runner.calls[%d] = %q, want %q (all=%v)", i, runner.calls[i], wantCalls[i], runner.calls)
+		}
 	}
 }

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,5 +267,63 @@ func TestDoctorVaultValidationAndSilentDecrypt(t *testing.T) {
 		if resp.Status != "fail" || vc.Status != "fail" || !strings.Contains(vc.Detail, "truncated CRTXV1 envelope") {
 			t.Fatalf("unexpected truncated vault (%s) response: %+v", tc.name, resp)
 		}
+	}
+}
+
+func TestDoctorCheckRemoteLLMProbeStatus(t *testing.T) {
+	statusCode := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(statusCode)
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	dataDir := filepath.Join(tmp, "data")
+	cfg := "[core]\ndata_dir = \"" + dataDir + "\"\n" +
+		"[pipeline]\nworker_provider = \"ollama\"\nworker_base_url = \"" + srv.URL + "\"\n" +
+		"[sync]\nbackend = \"none\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := ExecuteArgs([]string{"--config", cfgPath, "init"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: code=%d err=%s", code, errBuf.String())
+	}
+
+	for _, tc := range []struct {
+		name       string
+		code       int
+		wantStatus string
+		wantSubstr string
+	}{
+		{"http 200 ok", http.StatusOK, "ok", "remote HTTP 200"},
+		{"http 404 warn", http.StatusNotFound, "warn", "remote HTTP 404"},
+		{"http 500 warn", http.StatusInternalServerError, "warn", "remote HTTP 500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode = tc.code
+			out.Reset()
+			errBuf.Reset()
+			if exitCode := ExecuteArgs([]string{"--config", cfgPath, "--json", "doctor", "--check-remote"}, strings.NewReader(""), &out, &errBuf); exitCode != 0 {
+				t.Fatalf("doctor --check-remote exit = %d, want 0 (out=%s err=%s)", exitCode, out.String(), errBuf.String())
+			}
+			var resp struct {
+				Status string        `json:"status"`
+				Checks []DoctorCheck `json:"checks"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("invalid doctor json: %v (%s)", err, out.String())
+			}
+			lc := findDoctorCheck(t, resp.Checks, "llm_worker")
+			if lc.Status != tc.wantStatus || !strings.Contains(lc.Detail, tc.wantSubstr) {
+				t.Fatalf("llm_worker = %+v, want status=%q detail containing %q", lc, tc.wantStatus, tc.wantSubstr)
+			}
+		})
 	}
 }
