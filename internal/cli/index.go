@@ -81,15 +81,28 @@ func formatCompactIndex(s *store.IndexStats) string {
 		s.EntitiesActive, s.RulesActive, s.PendingReview, s.StagingUnprocessed, s.StagingTotal, vaultState,
 	)
 
+	const maxIndexTypes = 8
 	var typeParts []string
 	if len(s.EntityTypes) > 0 {
 		keys := make([]string, 0, len(s.EntityTypes))
 		for k := range s.EntityTypes {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
+		sort.Slice(keys, func(i, j int) bool {
+			if s.EntityTypes[keys[i]] != s.EntityTypes[keys[j]] {
+				return s.EntityTypes[keys[i]] > s.EntityTypes[keys[j]]
+			}
+			return keys[i] < keys[j]
+		})
+		limit := len(keys)
+		if limit > maxIndexTypes {
+			limit = maxIndexTypes
+		}
+		for _, k := range keys[:limit] {
 			typeParts = append(typeParts, fmt.Sprintf("%s:%d", k, s.EntityTypes[k]))
+		}
+		if len(keys) > maxIndexTypes {
+			typeParts = append(typeParts, fmt.Sprintf("+%d more", len(keys)-maxIndexTypes))
 		}
 	}
 

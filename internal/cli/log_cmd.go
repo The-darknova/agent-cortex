@@ -19,6 +19,7 @@ func newLogCmd(app *App) *cobra.Command {
 	var (
 		limitFlag   int
 		harnessFlag string
+		matchFlag   string
 	)
 	searchCmd := &cobra.Command{
 		Use:   "search <query>",
@@ -28,6 +29,10 @@ func newLogCmd(app *App) *cobra.Command {
 			if limitFlag < 1 {
 				return NewExitError(2, fmt.Sprintf("invalid --limit %d (must be >= 1)", limitFlag))
 			}
+			matchMode, err := store.ValidateMatchMode(matchFlag)
+			if err != nil {
+				return WrapExitError(2, err)
+			}
 
 			ss, err := app.OpenStaging()
 			if err != nil {
@@ -35,7 +40,7 @@ func newLogCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = ss.Close() }()
 
-			results, err := ss.SearchLog(cmd.Context(), args[0], harnessFlag, limitFlag)
+			results, err := ss.SearchLogWithMatch(cmd.Context(), args[0], harnessFlag, limitFlag, matchMode)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -43,6 +48,7 @@ func newLogCmd(app *App) *cobra.Command {
 			if app.JSONMode {
 				return WriteJSON(app.Stdout, map[string]any{
 					"query":   args[0],
+					"match":   matchMode,
 					"results": results,
 				})
 			}
@@ -67,6 +73,7 @@ func newLogCmd(app *App) *cobra.Command {
 	}
 	searchCmd.Flags().IntVar(&limitFlag, "limit", 5, "Maximum number of results")
 	searchCmd.Flags().StringVar(&harnessFlag, "harness", "", "Filter by harness name")
+	searchCmd.Flags().StringVar(&matchFlag, "match", "auto", "FTS multi-word match mode (auto|all|any)")
 
 	var windowFlag int
 	sliceCmd := &cobra.Command{

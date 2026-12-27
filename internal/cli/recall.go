@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -12,6 +13,7 @@ func newRecallCmd(app *App) *cobra.Command {
 	var (
 		typeFlag  string
 		limitFlag int
+		matchFlag string
 	)
 
 	cmd := &cobra.Command{
@@ -25,6 +27,10 @@ func newRecallCmd(app *App) *cobra.Command {
 			if limitFlag < 1 {
 				return NewExitError(2, fmt.Sprintf("invalid --limit %d (must be >= 1)", limitFlag))
 			}
+			matchMode, err := store.ValidateMatchMode(matchFlag)
+			if err != nil {
+				return WrapExitError(2, err)
+			}
 
 			cs, err := app.OpenCortex()
 			if err != nil {
@@ -32,7 +38,7 @@ func newRecallCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = cs.Close() }()
 
-			results, err := cs.Recall(cmd.Context(), args[0], typeFlag, limitFlag)
+			results, err := cs.RecallWithMatch(cmd.Context(), args[0], typeFlag, limitFlag, matchMode)
 			if err != nil {
 				return WrapExitError(1, err)
 			}
@@ -42,6 +48,7 @@ func newRecallCmd(app *App) *cobra.Command {
 					"query":   args[0],
 					"type":    typeFlag,
 					"limit":   limitFlag,
+					"match":   matchMode,
 					"results": results,
 				})
 			}
@@ -76,5 +83,6 @@ func newRecallCmd(app *App) *cobra.Command {
 
 	cmd.Flags().StringVar(&typeFlag, "type", "all", "Record type filter (all|entity|rule)")
 	cmd.Flags().IntVar(&limitFlag, "limit", 5, "Maximum number of results")
+	cmd.Flags().StringVar(&matchFlag, "match", "auto", "FTS multi-word match mode (auto|all|any)")
 	return cmd
 }

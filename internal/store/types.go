@@ -139,6 +139,35 @@ func SanitizeFTSTokens(query string) (rawTokens []string, quotedTokens []string)
 	return rawTokens, quotedTokens
 }
 
+// ValidateMatchMode validates and normalizes FTS match mode ("auto", "all", "any").
+func ValidateMatchMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return "auto", nil
+	}
+	switch m {
+	case "auto", "all", "any":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid match mode %q (expected auto|all|any)", mode)
+	}
+}
+
+// FilterFTSQueryTokens sanitizes a query into FTS5 tokens and drops pure boolean
+// filler words (and, or, not) so queries like "NOT AND OR" do not match prose words.
+func FilterFTSQueryTokens(query string) (rawTokens []string, quotedTokens []string) {
+	raw, quoted := SanitizeFTSTokens(query)
+	for i, tok := range raw {
+		switch strings.ToLower(strings.Trim(tok, `"'()[]{}.,;:!?`)) {
+		case "and", "or", "not":
+			continue
+		}
+		rawTokens = append(rawTokens, tok)
+		quotedTokens = append(quotedTokens, quoted[i])
+	}
+	return rawTokens, quotedTokens
+}
+
 // IsInternalReviewCategory reports whether a rule category belongs to internal review queues
 // rather than active user-visible rules.
 func IsInternalReviewCategory(category string) bool {
