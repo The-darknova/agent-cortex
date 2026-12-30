@@ -15,6 +15,8 @@ Local-first, harness-agnostic shared knowledge factory, zero-exposure secrets br
 
 ## Build & Install
 
+For pre-built GitHub Release binaries, `go install`, Arch `PKGBUILD`, Homebrew, and post-install verification, see [docs/install.md](docs/install.md).
+
 Requires **Go 1.26+** (`go.mod` dependencies including `modernc.org/sqlite v1.64.0` and `golang.org/x/*` require Go 1.26.0).
 
 ```bash
@@ -106,4 +108,5 @@ Engineering specs, roadmap, ADRs, and reference docs live under `docs/`:
 - [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
 - [Architecture](docs/architecture.md)
 - [Security Model](docs/security.md)
+- [Installation Guide](docs/install.md)
 - [Multi-PC Sync & Setup Guide](docs/sync.md)
