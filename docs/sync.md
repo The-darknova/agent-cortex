@@ -56,6 +56,15 @@ Sync is exposed via `cortex sync pull`, `cortex sync push`, and `cortex sync sta
 
 ## Setup Guide
 
+> **No Remote Cortex Installation Needed:** `cortex` only runs on your local PCs. You never need to install `cortex` on the remote server or execute manual SQL.
+>
+> **What you set up once:** provision the remote target and credentials, then edit `[sync]` in `~/.config/cortex/config.toml` (defaults to `backend = "none"`).
+>
+> **What Cortex auto-configures on first push/pull:**
+> - **SSH / SFTP**: only requires SSH + SFTP enabled and write permission at `ssh_remote_dir`. Cortex never runs remote shell commands (SFTP-only accounts such as `ForceCommand internal-sftp` work) and auto-creates `ssh_remote_dir` and `blobs/` (`0700`) on first push.
+> - **S3 / R2 / MinIO**: only requires an existing bucket and keys; Cortex auto-writes `blobs/` and `manifest.json` under `s3_prefix`.
+> - **Turso / libSQL**: only requires an empty database and token; Cortex auto-creates all schema tables on first push/pull.
+
 ### Step 1: Initialize Local Config
 
 ```bash
