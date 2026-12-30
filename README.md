@@ -62,6 +62,8 @@ cortex sync push
 cortex sync pull
 ```
 
+For step-by-step remote backend setup (Turso, S3/R2/MinIO, or SSH/SFTP), see [docs/sync.md](docs/sync.md).
+
 ## Harness Integration & Universal Skill
 
 - Universal agent skill (<200 tokens): `skills/SKILL.md`
@@ -104,4 +106,4 @@ Engineering specs, roadmap, ADRs, and reference docs live under `docs/`:
 - [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
 - [Architecture](docs/architecture.md)
 - [Security Model](docs/security.md)
-- [Multi-PC Sync](docs/sync.md)
+- [Multi-PC Sync & Setup Guide](docs/sync.md)
