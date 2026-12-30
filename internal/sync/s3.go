@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,7 +33,12 @@ func NewS3Backend(cfg config.SyncConfig, passFn PassphraseProvider) *S3Backend {
 	return &S3Backend{
 		cfg:    cfg,
 		passFn: passFn,
-		HTTP:   &http.Client{Timeout: 30 * time.Second},
+		HTTP: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -85,6 +91,9 @@ func (b *S3Backend) buildURL(key string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("parse s3_endpoint %q: %w", endpoint, err)
 	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return "", "", fmt.Errorf("refusing cleartext HTTP s3_endpoint %q (use https:// for non-loopback endpoints)", endpoint)
+	}
 	cleanKey := strings.TrimLeft(key, "/")
 	if b.cfg.S3UsePathStyle {
 		u.Path = path.Join("/", u.Path, b.cfg.S3Bucket, cleanKey)
@@ -127,12 +136,19 @@ func (b *S3Backend) doSignedRequestWithHeaders(ctx context.Context, method, key 
 	req.Header.Set("Host", u.Host)
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", payloadHash)
+	headerVals := map[string]string{
+		"host":                 u.Host,
+		"x-amz-content-sha256": payloadHash,
+		"x-amz-date":           amzDate,
+	}
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/octet-stream")
+		headerVals["content-type"] = "application/octet-stream"
 	}
 	for k, v := range extraHeaders {
 		if v != "" {
 			req.Header.Set(k, v)
+			headerVals[strings.ToLower(k)] = strings.TrimSpace(v)
 		}
 	}
 
@@ -140,13 +156,24 @@ func (b *S3Backend) doSignedRequestWithHeaders(ctx context.Context, method, key 
 	if canonicalURI == "" {
 		canonicalURI = "/"
 	}
-	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", u.Host, payloadHash, amzDate)
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	headerNames := make([]string, 0, len(headerVals))
+	for k := range headerVals {
+		headerNames = append(headerNames, k)
+	}
+	sort.Strings(headerNames)
+	var canonicalHeaders strings.Builder
+	for _, k := range headerNames {
+		canonicalHeaders.WriteString(k)
+		canonicalHeaders.WriteByte(':')
+		canonicalHeaders.WriteString(headerVals[k])
+		canonicalHeaders.WriteByte('\n')
+	}
+	signedHeaders := strings.Join(headerNames, ";")
 	canonicalRequest := strings.Join([]string{
 		method,
 		canonicalURI,
 		u.RawQuery,
-		canonicalHeaders,
+		canonicalHeaders.String(),
 		signedHeaders,
 		payloadHash,
 	}, "\n")
@@ -171,7 +198,12 @@ func (b *S3Backend) doSignedRequestWithHeaders(ctx context.Context, method, key 
 
 	client := b.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -179,9 +211,12 @@ func (b *S3Backend) doSignedRequestWithHeaders(ctx context.Context, method, key 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBlobBytes+1))
 	if err != nil {
 		return resp.StatusCode, resp.Header, nil, err
+	}
+	if len(respBody) > maxRemoteBlobBytes {
+		return resp.StatusCode, resp.Header, nil, fmt.Errorf("s3 response exceeds maximum supported size (%d bytes)", maxRemoteBlobBytes)
 	}
 	return resp.StatusCode, resp.Header, respBody, nil
 }
@@ -197,10 +232,22 @@ func (b *S3Backend) Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes
 }
 
 func (b *S3Backend) ConditionalPush(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte, expected *RemoteState) error {
+	if expected != nil && expected.ManifestJSON != "" && !b.cfg.EncryptRemoteDB {
+		var prev Manifest
+		if err := json.Unmarshal([]byte(expected.ManifestJSON), &prev); err == nil && prev.Encrypted {
+			return errors.New("refusing plaintext downgrade: remote manifest is encrypted while local sync.encrypt_remote_db is false")
+		}
+	}
 	var manifestHeaders map[string]string
 	if expected != nil && expected.ETag != "" {
-		manifestHeaders = map[string]string{"If-Match": expected.ETag}
-	} else if expected == nil || expected.UpdatedAt == "" {
+		etag := strings.TrimSpace(expected.ETag)
+		if strings.HasPrefix(etag, "W/") {
+			return fmt.Errorf("%w: refusing weak ETag %q for conditional S3 put", ErrSyncConflict, etag)
+		}
+		manifestHeaders = map[string]string{"If-Match": etag}
+	} else if expected != nil && expected.UpdatedAt != "" {
+		return fmt.Errorf("%w: missing ETag for existing remote manifest", ErrSyncConflict)
+	} else {
 		manifestHeaders = map[string]string{"If-None-Match": "*"}
 	}
 	return b.pushWithHeaders(ctx, snapshot, vaultBytes, manifestHeaders)
@@ -265,7 +312,7 @@ func (b *S3Backend) pushWithHeaders(ctx context.Context, snapshot *SyncSnapshot,
 	}
 	if code, _, body, err := b.doSignedRequestWithHeaders(ctx, http.MethodPut, b.objectKey("manifest.json"), mBytes, manifestHeaders); err != nil {
 		return fmt.Errorf("s3 put manifest: %w", err)
-	} else if code == http.StatusPreconditionFailed {
+	} else if code == http.StatusPreconditionFailed || code == http.StatusConflict {
 		return ErrSyncConflict
 	} else if code < 200 || code >= 300 {
 		return fmt.Errorf("s3 put manifest HTTP %d: %s", code, strings.TrimSpace(string(body)))

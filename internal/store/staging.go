@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -33,6 +32,9 @@ func OpenStaging(dataDir string) (*StagingStore, error) {
 		return nil, err
 	}
 	dbPath := filepath.Join(dataDir, "staging.db")
+	if err := precreateDBFile(dbPath); err != nil {
+		return nil, fmt.Errorf("prepare staging.db: %w", err)
+	}
 	dsn, err := sqliteDSN(dbPath)
 	if err != nil {
 		return nil, err
@@ -53,7 +55,10 @@ func OpenStaging(dataDir string) (*StagingStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate staging.db: %w", err)
 	}
-	_ = os.Chmod(dbPath, 0o600)
+	if err := chmodDBSidecars(dbPath); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("chmod staging.db sidecars: %w", err)
+	}
 
 	return &StagingStore{db: db, path: dbPath}, nil
 }
@@ -234,9 +239,15 @@ WHERE chunks_fts MATCH ?`
 			q += ` AND f.harness = ?`
 			args = append(args, h)
 		}
+		if limit > 1000 {
+			limit = 1000
+		}
 		fetchLimit := limit * 4
 		if fetchLimit < 20 {
 			fetchLimit = 20
+		}
+		if fetchLimit > 4000 {
+			fetchLimit = 4000
 		}
 		q += ` ORDER BY bm25(chunks_fts) ASC, c.created_at DESC LIMIT ?`
 		args = append(args, fetchLimit)
@@ -296,6 +307,9 @@ func (s *StagingStore) SliceLog(ctx context.Context, chunkID string, window int)
 	if window < 0 {
 		window = 0
 	}
+	if window > 100000 {
+		window = 100000
+	}
 	var sessionID string
 	var targetTurn int
 	err := s.db.QueryRowContext(ctx, `SELECT session_id, turn_index FROM chunks WHERE id = ?`, strings.TrimSpace(chunkID)).Scan(&sessionID, &targetTurn)
@@ -307,12 +321,18 @@ func (s *StagingStore) SliceLog(ctx context.Context, chunkID string, window int)
 	}
 
 	low := targetTurn - window
+	if low > targetTurn {
+		low = 0
+	}
 	high := targetTurn + window
+	if high < targetTurn {
+		high = targetTurn
+	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, session_id, turn_index, role, content, tool_name, exit_code, content_hash, processed, created_at
 FROM chunks
 WHERE session_id = ? AND turn_index BETWEEN ? AND ?
-ORDER BY turn_index ASC, created_at ASC`, sessionID, low, high)
+ORDER BY turn_index ASC, created_at ASC, id ASC`, sessionID, low, high)
 	if err != nil {
 		return nil, err
 	}
@@ -497,6 +517,12 @@ func (s *StagingStore) PurgeExpiredChunks(ctx context.Context, cutoffUTC string)
 // PurgeExpiredChunksWithOptions deletes chunks older than cutoffUTC. When onlyProcessed
 // is true, unprocessed chunks are preserved even past the TTL cutoff.
 func (s *StagingStore) PurgeExpiredChunksWithOptions(ctx context.Context, cutoffUTC string, onlyProcessed bool) (int, error) {
+	normCutoff, err := NormalizeTimestamp(cutoffUTC)
+	if err != nil {
+		return 0, fmt.Errorf("invalid cutoff timestamp: %w", err)
+	}
+	cutoffUTC = normCutoff
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -513,7 +539,10 @@ WHERE chunk_id IN (SELECT id FROM chunks WHERE created_at < ? AND processed = 1)
 		if err != nil {
 			return 0, err
 		}
-		deleted, _ := res.RowsAffected()
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
 		if _, err := tx.ExecContext(ctx, `
 DELETE FROM sessions
 WHERE id NOT IN (SELECT DISTINCT session_id FROM chunks)`); err != nil {
@@ -535,7 +564,10 @@ WHERE chunk_id IN (SELECT id FROM chunks WHERE created_at < ?)`, cutoffUTC); err
 	if err != nil {
 		return 0, err
 	}
-	deleted, _ := res.RowsAffected()
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM sessions

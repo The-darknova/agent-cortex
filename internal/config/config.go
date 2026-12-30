@@ -190,7 +190,7 @@ func ExpandPath(p string) (string, error) {
 // ExpandPaths expands configured filesystem paths in place.
 func (c *Config) ExpandPaths() error {
 	if c.Core.DataDir != "" {
-		expanded, err := ExpandPath(c.Core.DataDir)
+		expanded, err := ExpandPath(strings.TrimSpace(c.Core.DataDir))
 		if err != nil {
 			return fmt.Errorf("core.data_dir: %w", err)
 		}
@@ -208,7 +208,7 @@ func (c *Config) ExpandPaths() error {
 		c.Harnesses.WatchDirs[i] = expanded
 	}
 	if c.Sync.SSHKeyPath != "" {
-		expanded, err := ExpandPath(c.Sync.SSHKeyPath)
+		expanded, err := ExpandPath(strings.TrimSpace(c.Sync.SSHKeyPath))
 		if err != nil {
 			return fmt.Errorf("sync.ssh_key_path: %w", err)
 		}
@@ -217,7 +217,7 @@ func (c *Config) ExpandPaths() error {
 	if strings.TrimSpace(c.Sync.SSHKnownHostsPath) == "" {
 		c.Sync.SSHKnownHostsPath = "~/.ssh/known_hosts"
 	}
-	expandedKnownHosts, err := ExpandPath(c.Sync.SSHKnownHostsPath)
+	expandedKnownHosts, err := ExpandPath(strings.TrimSpace(c.Sync.SSHKnownHostsPath))
 	if err != nil {
 		return fmt.Errorf("sync.ssh_known_hosts_path: %w", err)
 	}
@@ -310,11 +310,17 @@ func WriteDefault(path string, force bool) (written bool, err error) {
 		}
 	}
 	dir := filepath.Dir(path)
+	dirExisted := false
+	if _, err := os.Stat(dir); err == nil {
+		dirExisted = true
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, fmt.Errorf("create config dir %q: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return false, fmt.Errorf("chmod config dir %q: %w", dir, err)
+	if !dirExisted {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return false, fmt.Errorf("chmod config dir %q: %w", dir, err)
+		}
 	}
 
 	var buf bytes.Buffer
@@ -323,13 +329,30 @@ func WriteDefault(path string, force bool) (written bool, err error) {
 		return false, fmt.Errorf("encode default config: %w", err)
 	}
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, buf.Bytes(), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".config-*")
+	if err != nil {
+		return false, fmt.Errorf("create temp config in %q: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanup()
+		return false, fmt.Errorf("chmod config %q: %w", tmpPath, err)
+	}
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		cleanup()
 		return false, fmt.Errorf("write config %q: %w", tmpPath, err)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return false, fmt.Errorf("sync config %q: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return false, fmt.Errorf("chmod config %q: %w", tmpPath, err)
+		return false, fmt.Errorf("close config %q: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
@@ -354,14 +377,17 @@ func (c *Config) Validate() error {
 	if c.Harnesses.WatchPollSeconds < 1 {
 		errs = append(errs, fmt.Sprintf("harnesses.watch_poll_seconds must be >= 1 (got %d)", c.Harnesses.WatchPollSeconds))
 	}
-	if c.Pipeline.StagingTTLHours < 1 {
-		errs = append(errs, fmt.Sprintf("pipeline.staging_ttl_hours must be >= 1 (got %d)", c.Pipeline.StagingTTLHours))
+	if c.Pipeline.StagingTTLHours < 1 || c.Pipeline.StagingTTLHours > 87600 {
+		errs = append(errs, fmt.Sprintf("pipeline.staging_ttl_hours must be in [1, 87600] (got %d)", c.Pipeline.StagingTTLHours))
 	}
 	if !slices.Contains([]string{"gemini", "openai", "ollama"}, c.Pipeline.WorkerProvider) {
 		errs = append(errs, fmt.Sprintf("pipeline.worker_provider must be one of gemini, openai, ollama (got %q)", c.Pipeline.WorkerProvider))
 	}
-	if strings.TrimSpace(c.Pipeline.WorkerModel) == "" {
+	model := strings.TrimSpace(c.Pipeline.WorkerModel)
+	if model == "" {
 		errs = append(errs, "pipeline.worker_model must not be empty")
+	} else if strings.ContainsAny(model, "?#\\\r\n\t \x00") || strings.Contains(model, "..") {
+		errs = append(errs, fmt.Sprintf("pipeline.worker_model contains disallowed characters: %q", model))
 	}
 	if math.IsNaN(c.Pipeline.AutoMergeConfidence) || math.IsInf(c.Pipeline.AutoMergeConfidence, 0) ||
 		c.Pipeline.AutoMergeConfidence < 0.0 || c.Pipeline.AutoMergeConfidence > 1.0 {
@@ -409,6 +435,17 @@ func (c *Config) Validate() error {
 	if c.Sync.SSHPort < 1 || c.Sync.SSHPort > 65535 {
 		errs = append(errs, fmt.Sprintf("sync.ssh_port must be in 1..65535 (got %d)", c.Sync.SSHPort))
 	}
+	if bkt := strings.TrimSpace(c.Sync.S3Bucket); bkt != "" && strings.ContainsAny(bkt, "/?# \t\r\n\\") {
+		errs = append(errs, fmt.Sprintf("sync.s3_bucket contains invalid characters: %q", bkt))
+	}
+	if pfx := strings.TrimSpace(c.Sync.S3Prefix); pfx != "" {
+		for _, seg := range strings.Split(strings.Trim(pfx, "/"), "/") {
+			if seg == ".." || seg == "." {
+				errs = append(errs, fmt.Sprintf("sync.s3_prefix must not contain path traversal segments: %q", pfx))
+				break
+			}
+		}
+	}
 	if raw := strings.TrimSpace(c.Sync.S3Endpoint); raw != "" {
 		if err := validateEndpointURL(raw, "http", "https"); err != nil {
 			errs = append(errs, fmt.Sprintf("sync.s3_endpoint invalid: %v", err))
@@ -434,6 +471,12 @@ func validateEndpointURL(raw string, allowedSchemes ...string) error {
 	if u.Host == "" {
 		return errors.New("missing host")
 	}
+	if u.User != nil {
+		return errors.New("must not contain embedded userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("must not contain query string or fragment")
+	}
 	if !slices.Contains(allowedSchemes, u.Scheme) {
 		return fmt.Errorf("unsupported scheme %q (expected one of %s)", u.Scheme, strings.Join(allowedSchemes, ", "))
 	}
@@ -442,6 +485,9 @@ func validateEndpointURL(raw string, allowedSchemes ...string) error {
 
 // ValidateCron validates a standard 5-field cron expression (minute hour dom month dow).
 func ValidateCron(expr string) error {
+	if strings.ContainsAny(expr, "\r\n\x00") {
+		return errors.New("cron expression must not contain newlines or NUL bytes")
+	}
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return fmt.Errorf("expected 5 fields, got %d", len(fields))
@@ -537,8 +583,11 @@ func validateCronField(field string, minVal, maxVal int) error {
 			if len(halves) != 2 || halves[0] == "" || halves[1] == "" {
 				return fmt.Errorf("invalid step expression %q", part)
 			}
+			if !isAllDigits(halves[1]) {
+				return fmt.Errorf("invalid step %q", halves[1])
+			}
 			step, err := strconv.Atoi(halves[1])
-			if err != nil || step < 1 {
+			if err != nil || step < 1 || step > (maxVal-minVal+1) {
 				return fmt.Errorf("invalid step %q", halves[1])
 			}
 			rangeExpr = halves[0]
@@ -551,6 +600,9 @@ func validateCronField(field string, minVal, maxVal int) error {
 			if len(bounds) != 2 || bounds[0] == "" || bounds[1] == "" {
 				return fmt.Errorf("invalid range %q", rangeExpr)
 			}
+			if !isAllDigits(bounds[0]) || !isAllDigits(bounds[1]) {
+				return fmt.Errorf("non-numeric range %q", rangeExpr)
+			}
 			start, err1 := strconv.Atoi(bounds[0])
 			end, err2 := strconv.Atoi(bounds[1])
 			if err1 != nil || err2 != nil {
@@ -561,10 +613,25 @@ func validateCronField(field string, minVal, maxVal int) error {
 			}
 			continue
 		}
+		if !isAllDigits(rangeExpr) {
+			return fmt.Errorf("value %q out of bounds [%d,%d]", rangeExpr, minVal, maxVal)
+		}
 		val, err := strconv.Atoi(rangeExpr)
 		if err != nil || val < minVal || val > maxVal {
 			return fmt.Errorf("value %q out of bounds [%d,%d]", rangeExpr, minVal, maxVal)
 		}
 	}
 	return nil
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

@@ -22,7 +22,7 @@ func normTS(s string) string {
 	if n, err := store.NormalizeTimestamp(s); err == nil {
 		return n
 	}
-	return s
+	return ""
 }
 
 // MergeSnapshots deterministically merges local and remote snapshots using row-level LWW,
@@ -56,7 +56,7 @@ func MergeSnapshots(local, remote *SyncSnapshot) *store.MergedSnapshotData {
 	sort.Strings(ids)
 	for _, id := range ids {
 		e := byID[id]
-		foldKey := strings.ToLower(e.CanonicalName)
+		foldKey := strings.ToLower(strings.TrimSpace(e.CanonicalName))
 		cur, ok := byName[foldKey]
 		if !ok {
 			byName[foldKey] = e
@@ -101,32 +101,44 @@ func MergeSnapshots(local, remote *SyncSnapshot) *store.MergedSnapshotData {
 	}
 	sort.Strings(loserIDs)
 
-	// Merge aliases by alias primary key via LWW, then remap entity_id and drop dangling rows.
+	// Merge aliases by case-insensitive trimmed alias via LWW, remap entity_id,
+	// drop dangling rows, and propagate surviving entity tombstones when older/equal.
 	aliasMap := make(map[string]store.EntityAlias)
 	if local != nil {
 		for _, a := range local.Aliases {
-			aliasMap[a.Alias] = a
+			k := strings.ToLower(strings.TrimSpace(a.Alias))
+			cur, ok := aliasMap[k]
+			if !ok || LWWWins(a.UpdatedAt, a.DeviceID, cur.UpdatedAt, cur.DeviceID) {
+				aliasMap[k] = a
+			}
 		}
 	}
 	if remote != nil {
 		for _, a := range remote.Aliases {
-			cur, ok := aliasMap[a.Alias]
+			k := strings.ToLower(strings.TrimSpace(a.Alias))
+			cur, ok := aliasMap[k]
 			if !ok || LWWWins(a.UpdatedAt, a.DeviceID, cur.UpdatedAt, cur.DeviceID) {
-				aliasMap[a.Alias] = a
+				aliasMap[k] = a
 			}
 		}
 	}
 	aliases := make([]store.EntityAlias, 0, len(aliasMap))
 	for _, a := range aliasMap {
 		a.EntityID = resolveID(a.EntityID)
-		if _, ok := survivingEntities[a.EntityID]; !ok {
+		owner, ok := survivingEntities[a.EntityID]
+		if !ok {
 			continue
+		}
+		if owner.DeletedAt != nil && a.DeletedAt == nil && normTS(a.UpdatedAt) <= normTS(*owner.DeletedAt) {
+			del := *owner.DeletedAt
+			a.DeletedAt = &del
 		}
 		aliases = append(aliases, a)
 	}
 	sort.Slice(aliases, func(i, j int) bool { return aliases[i].Alias < aliases[j].Alias })
 
-	// Merge relations by id via LWW, remap endpoints, drop self-collapsing or dangling relations.
+	// Merge relations by id via LWW, remap endpoints, drop self-collapsing or dangling relations,
+	// and deduplicate active edges by (from, to, LOWER(relation_type)) via LWW.
 	relMap := make(map[string]store.Relation)
 	if local != nil {
 		for _, r := range local.Relations {
@@ -141,6 +153,10 @@ func MergeSnapshots(local, remote *SyncSnapshot) *store.MergedSnapshotData {
 			}
 		}
 	}
+	type edgeKey struct {
+		from, to, typ string
+	}
+	activeEdgeWinner := make(map[edgeKey]store.Relation)
 	relations := make([]store.Relation, 0, len(relMap))
 	for _, r := range relMap {
 		r.FromEntityID = resolveID(r.FromEntityID)
@@ -148,12 +164,30 @@ func MergeSnapshots(local, remote *SyncSnapshot) *store.MergedSnapshotData {
 		if r.FromEntityID == r.ToEntityID {
 			continue
 		}
-		if _, ok := survivingEntities[r.FromEntityID]; !ok {
+		fromEnt, okFrom := survivingEntities[r.FromEntityID]
+		toEnt, okTo := survivingEntities[r.ToEntityID]
+		if !okFrom || !okTo {
 			continue
 		}
-		if _, ok := survivingEntities[r.ToEntityID]; !ok {
+		if r.DeletedAt == nil {
+			if fromEnt.DeletedAt != nil && normTS(r.UpdatedAt) <= normTS(*fromEnt.DeletedAt) {
+				del := *fromEnt.DeletedAt
+				r.DeletedAt = &del
+			} else if toEnt.DeletedAt != nil && normTS(r.UpdatedAt) <= normTS(*toEnt.DeletedAt) {
+				del := *toEnt.DeletedAt
+				r.DeletedAt = &del
+			}
+		}
+		if r.DeletedAt != nil {
+			relations = append(relations, r)
 			continue
 		}
+		ek := edgeKey{from: r.FromEntityID, to: r.ToEntityID, typ: strings.ToLower(strings.TrimSpace(r.RelationType))}
+		if cur, exists := activeEdgeWinner[ek]; !exists || LWWWins(r.UpdatedAt, r.DeviceID, cur.UpdatedAt, cur.DeviceID) {
+			activeEdgeWinner[ek] = r
+		}
+	}
+	for _, r := range activeEdgeWinner {
 		relations = append(relations, r)
 	}
 	sort.Slice(relations, func(i, j int) bool { return relations[i].ID < relations[j].ID })

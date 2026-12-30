@@ -15,10 +15,57 @@ import (
 )
 
 var (
-	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	multiSpaceRe     = regexp.MustCompile(`[ \t]{2,}`)
-	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
+	ansiEscapeRe   = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	multiSpaceRe   = regexp.MustCompile(`[ \t]{2,}`)
+	multiNewlineRe = regexp.MustCompile(`\n{3,}`)
 )
+
+func clampConfidence(c float64) float64 {
+	if c < 0 {
+		return 0
+	}
+	if c > 1 {
+		return 1
+	}
+	return c
+}
+
+func validateDigestResponse(resp *DigestResponse) error {
+	const maxItemsPerBucket = 200
+	if resp == nil {
+		return nil
+	}
+	if len(resp.EntitiesUpsert) > maxItemsPerBucket ||
+		len(resp.RulesUpsert) > maxItemsPerBucket ||
+		len(resp.LessonsLearned) > maxItemsPerBucket ||
+		len(resp.Refinements) > maxItemsPerBucket {
+		return fmt.Errorf("consolidation response exceeds %d items per bucket", maxItemsPerBucket)
+	}
+	for i := range resp.EntitiesUpsert {
+		resp.EntitiesUpsert[i].Confidence = clampConfidence(resp.EntitiesUpsert[i].Confidence)
+		resp.EntitiesUpsert[i].CanonicalName = SanitizeNoise(resp.EntitiesUpsert[i].CanonicalName)
+		resp.EntitiesUpsert[i].Summary = SanitizeNoise(resp.EntitiesUpsert[i].Summary)
+	}
+	for i := range resp.RulesUpsert {
+		if store.IsInternalReviewCategory(strings.TrimSpace(resp.RulesUpsert[i].Category)) {
+			return fmt.Errorf("refusing internal review category %q in worker rules_upsert", resp.RulesUpsert[i].Category)
+		}
+		resp.RulesUpsert[i].Confidence = clampConfidence(resp.RulesUpsert[i].Confidence)
+		resp.RulesUpsert[i].Title = SanitizeNoise(resp.RulesUpsert[i].Title)
+		resp.RulesUpsert[i].Content = SanitizeNoise(resp.RulesUpsert[i].Content)
+	}
+	for i := range resp.LessonsLearned {
+		resp.LessonsLearned[i].Confidence = clampConfidence(resp.LessonsLearned[i].Confidence)
+		resp.LessonsLearned[i].Title = SanitizeNoise(resp.LessonsLearned[i].Title)
+		resp.LessonsLearned[i].Content = SanitizeNoise(resp.LessonsLearned[i].Content)
+	}
+	for i := range resp.Refinements {
+		resp.Refinements[i].Confidence = clampConfidence(resp.Refinements[i].Confidence)
+		resp.Refinements[i].TargetNameOrID = SanitizeNoise(resp.Refinements[i].TargetNameOrID)
+		resp.Refinements[i].UpdatedSummary = SanitizeNoise(resp.Refinements[i].UpdatedSummary)
+	}
+	return nil
+}
 
 // AutoSyncFunc optionally triggers remote push after Stage 4 commits locally.
 type AutoSyncFunc func(ctx context.Context) error
@@ -197,6 +244,9 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 	if resp == nil {
 		return nil
 	}
+	if err := validateDigestResponse(resp); err != nil {
+		return err
+	}
 	threshold := cfg.Pipeline.AutoMergeConfidence
 
 	var (
@@ -343,6 +393,9 @@ func applyConsolidation(ctx context.Context, cfg *config.Config, cs *store.Corte
 			continue
 		}
 		if existing != nil && isProtectedSource(existing.Entity.Source) {
+			if len(cand.Attributes) == 0 && len(cand.Aliases) == 0 {
+				continue
+			}
 			// Preserve protected source, summary, type, and confidence; only add non-conflicting attrs/aliases.
 			conf := existing.Entity.Confidence
 			if _, err := cs.SetEntity(ctx, store.SetEntityInput{

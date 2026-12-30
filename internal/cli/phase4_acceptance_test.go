@@ -170,6 +170,7 @@ func startAcceptanceS3Server(t *testing.T) (*s3Mock, *httptest.Server) {
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
 			m.objects[r.URL.Path] = body
+			w.Header().Set("ETag", fmt.Sprintf(`"%x"`, len(body)))
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			body, ok := m.objects[r.URL.Path]
@@ -177,6 +178,7 @@ func startAcceptanceS3Server(t *testing.T) (*s3Mock, *httptest.Server) {
 				http.NotFound(w, r)
 				return
 			}
+			w.Header().Set("ETag", fmt.Sprintf(`"%x"`, len(body)))
 			_, _ = w.Write(body)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -488,17 +490,32 @@ ssh_known_hosts_path = %q
 
 		// Verify remote SSH files are strictly CRTXV1 ciphertext with zero plaintext secrets or entities.
 		remoteDir := filepath.Join(sftpRoot, "cortex-sync")
-		for _, fname := range []string{"vault.enc", "cortex-snapshot.enc"} {
-			raw, err := os.ReadFile(filepath.Join(remoteDir, fname))
+		manifestRaw, err := os.ReadFile(filepath.Join(remoteDir, "manifest.json"))
+		if err != nil {
+			t.Fatalf("read remote manifest.json: %v", err)
+		}
+		var sshManifest struct {
+			Encrypted   bool   `json:"encrypted"`
+			SnapshotKey string `json:"snapshot_key"`
+			VaultKey    string `json:"vault_key"`
+		}
+		if err := json.Unmarshal(manifestRaw, &sshManifest); err != nil {
+			t.Fatalf("decode remote manifest.json: %v", err)
+		}
+		if !sshManifest.Encrypted || sshManifest.SnapshotKey == "" || sshManifest.VaultKey == "" {
+			t.Fatalf("unexpected remote SSH manifest: %s", string(manifestRaw))
+		}
+		for _, relPath := range []string{sshManifest.VaultKey, sshManifest.SnapshotKey} {
+			raw, err := os.ReadFile(filepath.Join(remoteDir, relPath))
 			if err != nil {
-				t.Fatalf("read remote %s: %v", fname, err)
+				t.Fatalf("read remote %s: %v", relPath, err)
 			}
 			if !bytes.HasPrefix(raw, []byte("CRTXV1")) {
-				t.Fatalf("remote %s missing CRTXV1 header", fname)
+				t.Fatalf("remote %s missing CRTXV1 header", relPath)
 			}
 			for _, forbidden := range []string{dbSecret, "Alpha SSH node", "Always check alpha SSH logs"} {
 				if bytes.Contains(raw, []byte(forbidden)) {
-					t.Fatalf("remote %s leaked plaintext %q!", fname, forbidden)
+					t.Fatalf("remote %s leaked plaintext %q!", relPath, forbidden)
 				}
 			}
 		}

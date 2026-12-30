@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/pipeline"
+	"github.com/The-darknova/agent-cortex/internal/store"
 	cortexsync "github.com/The-darknova/agent-cortex/internal/sync"
 	"github.com/The-darknova/agent-cortex/internal/vault"
 	"github.com/spf13/cobra"
@@ -116,7 +118,11 @@ func checkDoctorConfig(app *App) DoctorCheck {
 func checkDoctorDataDir(app *App) DoctorCheck {
 	info, err := os.Stat(app.Cfg.Core.DataDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return DoctorCheck{Name: "data_dir", Status: "warn", Detail: fmt.Sprintf("missing %s (run cortex init)", app.Cfg.Core.DataDir)}
+		detail := fmt.Sprintf("missing %s (run cortex init)", app.Cfg.Core.DataDir)
+		if app.ConfigLoadErr != nil {
+			detail += " [using defaults due to config error]"
+		}
+		return DoctorCheck{Name: "data_dir", Status: "warn", Detail: detail}
 	}
 	if err != nil {
 		return DoctorCheck{Name: "data_dir", Status: "fail", Detail: err.Error()}
@@ -124,8 +130,22 @@ func checkDoctorDataDir(app *App) DoctorCheck {
 	if !info.IsDir() {
 		return DoctorCheck{Name: "data_dir", Status: "fail", Detail: fmt.Sprintf("%s is not a directory", app.Cfg.Core.DataDir)}
 	}
+	warnings := []string{}
+	if app.ConfigLoadErr != nil {
+		warnings = append(warnings, "using default data_dir due to config error")
+	}
 	if info.Mode().Perm()&0o077 != 0 {
-		return DoctorCheck{Name: "data_dir", Status: "warn", Detail: fmt.Sprintf("%s has permissive mode %04o (recommend 0700)", app.Cfg.Core.DataDir, info.Mode().Perm())}
+		warnings = append(warnings, fmt.Sprintf("%s has permissive mode %04o (recommend 0700)", app.Cfg.Core.DataDir, info.Mode().Perm()))
+	}
+	for _, fname := range []string{"device_id", "cortex.db", "cortex.db-wal", "cortex.db-shm", "staging.db", "staging.db-wal", "staging.db-shm"} {
+		p := filepath.Join(app.Cfg.Core.DataDir, fname)
+		fi, serr := os.Stat(p)
+		if serr == nil && fi.Mode().Perm()&0o077 != 0 {
+			warnings = append(warnings, fmt.Sprintf("%s has permissive mode %04o (recommend 0600)", fname, fi.Mode().Perm()))
+		}
+	}
+	if len(warnings) > 0 {
+		return DoctorCheck{Name: "data_dir", Status: "warn", Detail: strings.Join(warnings, "; ")}
 	}
 	return DoctorCheck{Name: "data_dir", Status: "ok", Detail: fmt.Sprintf("%s (mode %04o)", app.Cfg.Core.DataDir, info.Mode().Perm())}
 }
@@ -137,22 +157,73 @@ func checkDoctorSQLite(path, name, table string, countUnprocessed bool) DoctorCh
 		return DoctorCheck{Name: name, Status: "fail", Detail: err.Error()}
 	}
 
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	dsn, err := store.SQLiteDSN(path)
 	if err != nil {
 		return DoctorCheck{Name: name, Status: "fail", Detail: err.Error()}
 	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return DoctorCheck{Name: name, Status: "fail", Detail: err.Error()}
+	}
+	db.SetMaxOpenConns(1)
 	defer func() { _ = db.Close() }()
 
-	var qc string
-	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil {
+	qcRows, err := db.Query(`PRAGMA quick_check`)
+	if err != nil {
 		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("quick_check failed: %v", err)}
 	}
-	if qc != "ok" {
-		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("quick_check=%s", qc)}
+	var qcProblems []string
+	for qcRows.Next() {
+		var row string
+		if serr := qcRows.Scan(&row); serr != nil {
+			_ = qcRows.Close()
+			return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("quick_check scan failed: %v", serr)}
+		}
+		if row != "ok" {
+			qcProblems = append(qcProblems, row)
+		}
+	}
+	if rerr := qcRows.Err(); rerr != nil {
+		_ = qcRows.Close()
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("quick_check failed: %v", rerr)}
+	}
+	_ = qcRows.Close()
+	if len(qcProblems) > 0 {
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("quick_check=%s", strings.Join(qcProblems, "; "))}
+	}
+
+	fkRows, err := db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("foreign_key_check failed: %v", err)}
+	}
+	fkViolations := 0
+	for fkRows.Next() {
+		fkViolations++
+	}
+	if rerr := fkRows.Err(); rerr != nil {
+		_ = fkRows.Close()
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("foreign_key_check failed: %v", rerr)}
+	}
+	_ = fkRows.Close()
+	if fkViolations > 0 {
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("foreign_key_check found %d violation(s)", fkViolations)}
 	}
 
 	var mode string
-	_ = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("journal_mode check failed: %v", err)}
+	}
+
+	requiredTables := []string{"entities", "entity_aliases", "relations", "rules", "sync_meta", "cortex_fts"}
+	if countUnprocessed {
+		requiredTables = []string{"sessions", "chunks", "chunks_fts"}
+	}
+	for _, tbl := range requiredTables {
+		var dummy int
+		if err := db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM %s", tbl)).Scan(&dummy); err != nil {
+			return DoctorCheck{Name: name, Status: "fail", Detail: fmt.Sprintf("table %s check failed: %v", tbl, err)}
+		}
+	}
 
 	var count int
 	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", table)
@@ -175,17 +246,28 @@ func checkDoctorSQLite(path, name, table string, countUnprocessed bool) DoctorCh
 
 func checkDoctorVault(app *App) DoctorCheck {
 	vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
-	info, err := os.Stat(vaultPath)
+	f, err := vault.OpenNoFollowRead(vaultPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return DoctorCheck{Name: "vault", Status: "ok", Detail: "not initialized"}
 	}
 	if err != nil {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: err.Error()}
 	}
+	defer func() { _ = f.Close() }()
 
-	blob, err := os.ReadFile(vaultPath)
+	info, err := f.Stat()
 	if err != nil {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: err.Error()}
+	}
+	if !info.Mode().IsRegular() {
+		return DoctorCheck{Name: "vault", Status: "fail", Detail: "vault.enc is not a regular file"}
+	}
+	blob, err := io.ReadAll(io.LimitReader(f, vault.MaxVaultFileBytes+1))
+	if err != nil {
+		return DoctorCheck{Name: "vault", Status: "fail", Detail: err.Error()}
+	}
+	if len(blob) > vault.MaxVaultFileBytes {
+		return DoctorCheck{Name: "vault", Status: "fail", Detail: fmt.Sprintf("vault.enc exceeds maximum size (%d bytes)", vault.MaxVaultFileBytes)}
 	}
 	if len(blob) < len(vault.MagicHeader) || !bytes.Equal(blob[:len(vault.MagicHeader)], []byte(vault.MagicHeader)) {
 		return DoctorCheck{Name: "vault", Status: "fail", Detail: "invalid CRTXV1 envelope header"}

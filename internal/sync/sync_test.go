@@ -694,9 +694,24 @@ func TestTwoPCSyncAcrossSSH_S3_AndTursoWithCiphertextVaultMerge(t *testing.T) {
 				}
 				s3Mem.mu.Unlock()
 			case "ssh":
-				vRaw, _ := os.ReadFile(filepath.Join(sftpRoot, "sync-"+strconv.FormatBool(tc.enc), "vault.enc"))
+				dir := filepath.Join(sftpRoot, "sync-"+strconv.FormatBool(tc.enc))
+				mRaw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+				if err != nil {
+					t.Fatalf("read SSH manifest.json: %v", err)
+				}
+				var m Manifest
+				if err := json.Unmarshal(mRaw, &m); err != nil {
+					t.Fatalf("decode SSH manifest.json: %v", err)
+				}
+				if m.VaultKey == "" {
+					t.Fatalf("SSH manifest missing vault_key: %s", string(mRaw))
+				}
+				vRaw, err := os.ReadFile(filepath.Join(dir, m.VaultKey))
+				if err != nil {
+					t.Fatalf("read SSH vault blob %s: %v", m.VaultKey, err)
+				}
 				if !bytes.HasPrefix(vRaw, []byte(vault.MagicHeader)) || bytes.Contains(vRaw, []byte("secret_val_from_")) {
-					t.Fatalf("SSH remote vault.enc not ciphertext!")
+					t.Fatalf("SSH remote vault blob not ciphertext!")
 				}
 			case "turso":
 				tursoMem.mu.Lock()

@@ -132,25 +132,40 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
+	maxKnown := 0
 	for _, m := range migrations {
-		var exists int
-		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
-		if err != nil {
-			return fmt.Errorf("check migration %d: %w", m.version, err)
+		if m.version > maxKnown {
+			maxKnown = m.version
 		}
-		if exists > 0 {
-			continue
-		}
+	}
 
+	var currentMax sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&currentMax); err != nil {
+		return fmt.Errorf("check max schema version: %w", err)
+	}
+	if currentMax.Valid && int(currentMax.Int64) > maxKnown {
+		return fmt.Errorf("database schema version %d is newer than supported version %d (upgrade cortex)", currentMax.Int64, maxKnown)
+	}
+
+	for _, m := range migrations {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			_ = tx.Rollback()
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("exec migration %d: %w", m.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, NowUTC()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, NowUTC()); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.version, err)
 		}

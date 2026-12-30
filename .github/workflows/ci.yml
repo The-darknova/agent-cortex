@@ -5,20 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
       - name: Run full check (lint, race tests, static tests, static build)
         run: make check
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Verify packaging recipe parity
         run: bash packaging/scripts/check-packaging.sh --strict-checksums
@@ -26,7 +35,7 @@ jobs:
       - name: Verify static binary and CLI smoke checks
         run: |
           file bin/cortex
-          ! ldd bin/cortex
+          ldd bin/cortex 2>&1 | grep -Eq 'not a dynamic executable|statically linked'
           ./bin/cortex version
           ./bin/cortex completion bash > /dev/null
           ./bin/cortex completion zsh > /dev/null

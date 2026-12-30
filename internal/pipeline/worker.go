@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
+	"github.com/The-darknova/agent-cortex/internal/store"
 )
 
 // WorkerClient sends deduplicated staging chunks to an LLM worker and returns structured consolidation items.
@@ -105,7 +108,12 @@ func NewWorkerClient(cfg config.PipelineConfig) (WorkerClient, error) {
 	if envName := strings.TrimSpace(cfg.WorkerAPIKeyEnv); envName != "" {
 		apiKey = strings.TrimSpace(os.Getenv(envName))
 	}
-	httpClient := &http.Client{Timeout: 60 * time.Second}
+	httpClient := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	switch cfg.WorkerProvider {
 	case "gemini":
@@ -115,6 +123,8 @@ func NewWorkerClient(cfg config.PipelineConfig) (WorkerClient, error) {
 				return nil, fmt.Errorf("missing gemini API key in env %s", cfg.WorkerAPIKeyEnv)
 			}
 			baseURL = "https://generativelanguage.googleapis.com"
+		} else if err := validateWorkerBaseURL(baseURL, true); err != nil {
+			return nil, err
 		}
 		return &GeminiClient{BaseURL: baseURL, Model: cfg.WorkerModel, APIKey: apiKey, HTTP: httpClient}, nil
 	case "openai":
@@ -124,17 +134,46 @@ func NewWorkerClient(cfg config.PipelineConfig) (WorkerClient, error) {
 				return nil, fmt.Errorf("missing openai API key in env %s", cfg.WorkerAPIKeyEnv)
 			}
 			baseURL = "https://api.openai.com"
+		} else if err := validateWorkerBaseURL(baseURL, true); err != nil {
+			return nil, err
 		}
 		return &OpenAIClient{BaseURL: baseURL, Model: cfg.WorkerModel, APIKey: apiKey, HTTP: httpClient}, nil
 	case "ollama":
 		baseURL := strings.TrimRight(strings.TrimSpace(cfg.WorkerBaseURL), "/")
 		if baseURL == "" {
 			baseURL = "http://localhost:11434"
+		} else if err := validateWorkerBaseURL(baseURL, false); err != nil {
+			return nil, err
 		}
-		return &OllamaClient{BaseURL: baseURL, Model: cfg.WorkerModel, HTTP: httpClient}, nil
+		return &OllamaClient{BaseURL: baseURL, Model: cfg.WorkerModel, APIKey: apiKey, HTTP: httpClient}, nil
 	default:
 		return nil, fmt.Errorf("unsupported worker_provider %q", cfg.WorkerProvider)
 	}
+}
+
+func validateWorkerBaseURL(raw string, requireTLSNonLoopback bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid worker_base_url %q", raw)
+	}
+	if u.User != nil {
+		return errors.New("worker_base_url must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("worker_base_url must not contain query or fragment")
+	}
+	if requireTLSNonLoopback && u.Scheme == "http" && !isLoopbackWorkerHost(u.Hostname()) {
+		return fmt.Errorf("refusing cleartext HTTP worker_base_url %q (use https:// for non-loopback endpoints)", raw)
+	}
+	return nil
+}
+
+func isLoopbackWorkerHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type GeminiClient struct {
@@ -149,11 +188,12 @@ func (c *GeminiClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 	if err != nil {
 		return nil, err
 	}
-	prompt := consolidationSystemPrompt + "\n\nINPUT:\n" + string(reqBytes)
-
 	bodyObj := map[string]any{
+		"systemInstruction": map[string]any{
+			"parts": []map[string]any{{"text": consolidationSystemPrompt}},
+		},
 		"contents": []map[string]any{
-			{"parts": []map[string]any{{"text": prompt}}},
+			{"parts": []map[string]any{{"text": string(reqBytes)}}},
 		},
 		"generationConfig": map[string]any{
 			"responseMimeType": "application/json",
@@ -164,7 +204,7 @@ func (c *GeminiClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 		return nil, err
 	}
 
-	endpoint := strings.TrimRight(c.BaseURL, "/") + "/v1beta/models/" + c.Model + ":generateContent"
+	endpoint := strings.TrimRight(c.BaseURL, "/") + "/v1beta/models/" + url.PathEscape(c.Model) + ":generateContent"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -194,7 +234,11 @@ func (c *GeminiClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 	if len(raw.Candidates) == 0 || len(raw.Candidates[0].Content.Parts) == 0 {
 		return nil, errors.New("gemini returned no candidate parts")
 	}
-	return decodeDigestResponse(raw.Candidates[0].Content.Parts[0].Text)
+	var combined strings.Builder
+	for _, part := range raw.Candidates[0].Content.Parts {
+		combined.WriteString(part.Text)
+	}
+	return decodeDigestResponse(combined.String())
 }
 
 type OpenAIClient struct {
@@ -256,6 +300,7 @@ func (c *OpenAIClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 type OllamaClient struct {
 	BaseURL string
 	Model   string
+	APIKey  string
 	HTTP    *http.Client
 }
 
@@ -284,6 +329,9 @@ func (c *OllamaClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
 
 	respBytes, err := doHTTP(c.HTTP, httpReq)
 	if err != nil {
@@ -306,7 +354,12 @@ func (c *OllamaClient) Consolidate(ctx context.Context, req DigestRequest) (*Dig
 
 func doHTTP(client *http.Client, req *http.Request) ([]byte, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = &http.Client{
+			Timeout: 60 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -319,7 +372,11 @@ func doHTTP(client *http.Client, req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		snippet := store.StripANSI(strings.TrimSpace(string(data)))
+		if len(snippet) > 512 {
+			snippet = snippet[:512] + "..."
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 	}
 	return data, nil
 }
@@ -343,9 +400,30 @@ func StripCodeFences(s string) string {
 
 func decodeDigestResponse(raw string) (*DigestResponse, error) {
 	cleaned := StripCodeFences(raw)
-	var out DigestResponse
-	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(cleaned), &top); err != nil {
 		return nil, fmt.Errorf("parse worker JSON response: %w", err)
+	}
+	hasKnown := false
+	for _, k := range []string{"entities_upsert", "rules_upsert", "lessons_learned", "refinements"} {
+		if _, ok := top[k]; ok {
+			hasKnown = true
+			break
+		}
+	}
+	if !hasKnown {
+		return nil, errors.New("parse worker JSON response: missing expected consolidation keys")
+	}
+
+	var out DigestResponse
+	dec := json.NewDecoder(strings.NewReader(cleaned))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("parse worker JSON response: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("parse worker JSON response: unexpected trailing JSON data")
 	}
 	return &out, nil
 }

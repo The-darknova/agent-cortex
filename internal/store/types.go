@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,21 +56,27 @@ func NewULID() string {
 	return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), ulidEntropy).String()
 }
 
-// EnsureDataDir ensures dataDir exists with 0700 permissions.
+// EnsureDataDir ensures dataDir exists with 0700 permissions (only chmodding newly created dirs).
 func EnsureDataDir(dataDir string) error {
 	if strings.TrimSpace(dataDir) == "" {
 		return errors.New("data_dir must not be empty")
 	}
+	dirExisted := false
+	if _, err := os.Stat(dataDir); err == nil {
+		dirExisted = true
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data_dir %q: %w", dataDir, err)
 	}
-	if err := os.Chmod(dataDir, 0o700); err != nil {
-		return fmt.Errorf("chmod data_dir %q: %w", dataDir, err)
+	if !dirExisted {
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			return fmt.Errorf("chmod data_dir %q: %w", dataDir, err)
+		}
 	}
 	return nil
 }
 
-// EnsureDeviceID reads <dataDir>/device_id or creates it with 0600 permissions.
+// EnsureDeviceID reads <dataDir>/device_id or creates it atomically with 0600 permissions.
 func EnsureDeviceID(dataDir string) (string, error) {
 	if err := EnsureDataDir(dataDir); err != nil {
 		return "", err
@@ -86,30 +93,102 @@ func EnsureDeviceID(dataDir string) (string, error) {
 	}
 
 	id := NewULID()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(id+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("write device_id %q: %w", tmp, err)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if raw, rerr := os.ReadFile(path); rerr == nil {
+				if existing := strings.TrimSpace(string(raw)); existing != "" {
+					return existing, nil
+				}
+			}
+		}
+		tmpFile, terr := os.CreateTemp(dataDir, ".device_id-*")
+		if terr != nil {
+			return "", fmt.Errorf("create temp device_id in %q: %w", dataDir, terr)
+		}
+		tmpName := tmpFile.Name()
+		if cerr := tmpFile.Chmod(0o600); cerr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("chmod device_id %q: %w", tmpName, cerr)
+		}
+		if _, werr := tmpFile.Write([]byte(id + "\n")); werr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("write device_id %q: %w", tmpName, werr)
+		}
+		if serr := tmpFile.Sync(); serr != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("sync device_id %q: %w", tmpName, serr)
+		}
+		if cerr := tmpFile.Close(); cerr != nil {
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("close device_id %q: %w", tmpName, cerr)
+		}
+		if rerr := os.Rename(tmpName, path); rerr != nil {
+			_ = os.Remove(tmpName)
+			return "", fmt.Errorf("rename device_id %q: %w", path, rerr)
+		}
+		return id, nil
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return "", fmt.Errorf("chmod device_id %q: %w", tmp, err)
+	if _, werr := f.Write([]byte(id + "\n")); werr != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write device_id %q: %w", path, werr)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return "", fmt.Errorf("rename device_id %q: %w", path, err)
+	if serr := f.Sync(); serr != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("sync device_id %q: %w", path, serr)
+	}
+	if cerr := f.Close(); cerr != nil {
+		return "", fmt.Errorf("close device_id %q: %w", path, cerr)
 	}
 	return id, nil
 }
 
-func sqliteDSN(dbPath string) (string, error) {
+// SQLiteDSN builds a properly escaped file: URI DSN with WAL, FK, busy_timeout, and synchronous PRAGMAs.
+func SQLiteDSN(dbPath string) (string, error) {
 	abs, err := filepath.Abs(dbPath)
 	if err != nil {
 		return "", fmt.Errorf("abs path %q: %w", dbPath, err)
 	}
-	return fmt.Sprintf(
-		"file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
-		abs,
-	), nil
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(abs),
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
+	}
+	return u.String(), nil
+}
+
+func sqliteDSN(dbPath string) (string, error) {
+	return SQLiteDSN(dbPath)
+}
+
+func precreateDBFile(dbPath string) error {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dbPath, 0o600)
+}
+
+func chmodDBSidecars(dbPath string) error {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if _, err := os.Stat(p); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := os.Chmod(p, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ContentHash computes the deterministic SHA-256 hex hash for a staging chunk.
@@ -119,9 +198,20 @@ func ContentHash(role, toolName, content string) string {
 }
 
 // SanitizeFTSTokens splits a user query into safe FTS5 tokens containing at least one
-// Unicode letter or digit, escaping any embedded quotes.
+// Unicode letter or digit, stripping NUL bytes and escaping any embedded quotes.
 func SanitizeFTSTokens(query string) (rawTokens []string, quotedTokens []string) {
+	const (
+		maxFTSQueryBytes = 4096
+		maxFTSTokens     = 64
+	)
+	query = strings.ReplaceAll(query, "\x00", "")
+	if len(query) > maxFTSQueryBytes {
+		query = query[:maxFTSQueryBytes]
+	}
 	for _, field := range strings.Fields(query) {
+		if len(rawTokens) >= maxFTSTokens {
+			break
+		}
 		hasAlphaNum := false
 		for _, r := range field {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {

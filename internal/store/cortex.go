@@ -29,6 +29,9 @@ func OpenCortex(dataDir string) (*CortexStore, error) {
 	}
 
 	dbPath := filepath.Join(dataDir, "cortex.db")
+	if err := precreateDBFile(dbPath); err != nil {
+		return nil, fmt.Errorf("prepare cortex.db: %w", err)
+	}
 	dsn, err := sqliteDSN(dbPath)
 	if err != nil {
 		return nil, err
@@ -53,7 +56,10 @@ func OpenCortex(dataDir string) (*CortexStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("cache device_id in sync_meta: %w", err)
 	}
-	_ = os.Chmod(dbPath, 0o600)
+	if err := chmodDBSidecars(dbPath); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("chmod cortex.db sidecars: %w", err)
+	}
 
 	return &CortexStore{
 		db:       db,
@@ -248,9 +254,13 @@ WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
 		}
 		_ = arows.Close()
 
+		reassignedOwners := make(map[string]struct{})
 		for _, m := range matches {
 			if m.ownerID != entityID && !in.ForceAliases {
 				return nil, fmt.Errorf("alias %q is already assigned to entity %q (pass --force to reassign)", alias, m.ownerName)
+			}
+			if m.ownerID != entityID {
+				reassignedOwners[m.ownerID] = struct{}{}
 			}
 		}
 		for _, m := range matches {
@@ -274,18 +284,46 @@ ON CONFLICT(alias) DO UPDATE SET
 			alias, entityID, now, s.deviceID); err != nil {
 			return nil, fmt.Errorf("upsert entity alias %q: %w", alias, err)
 		}
+		for ownerID := range reassignedOwners {
+			if err := syncEntityFTSTx(ctx, tx, ownerID); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for _, rawAlias := range in.RemoveAliases {
 		alias := strings.TrimSpace(rawAlias)
 		if alias == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
+		targetFold := strings.ToLower(alias)
+		arows, aerr := tx.QueryContext(ctx, `SELECT alias FROM entity_aliases WHERE entity_id = ? AND deleted_at IS NULL`, entityID)
+		if aerr != nil {
+			return nil, fmt.Errorf("query aliases for removal: %w", aerr)
+		}
+		var toRemove []string
+		for arows.Next() {
+			var ra string
+			if serr := arows.Scan(&ra); serr != nil {
+				_ = arows.Close()
+				return nil, serr
+			}
+			if strings.ToLower(ra) == targetFold {
+				toRemove = append(toRemove, ra)
+			}
+		}
+		if rerr := arows.Err(); rerr != nil {
+			_ = arows.Close()
+			return nil, rerr
+		}
+		_ = arows.Close()
+		for _, ra := range toRemove {
+			if _, err := tx.ExecContext(ctx, `
 UPDATE entity_aliases
 SET deleted_at = ?, updated_at = ?, device_id = ?
-WHERE LOWER(alias) = LOWER(?) AND entity_id = ? AND deleted_at IS NULL`,
-			now, now, s.deviceID, alias, entityID); err != nil {
-			return nil, fmt.Errorf("remove entity alias %q: %w", alias, err)
+WHERE alias = ? AND entity_id = ? AND deleted_at IS NULL`,
+				now, now, s.deviceID, ra, entityID); err != nil {
+				return nil, fmt.Errorf("remove entity alias %q: %w", alias, err)
+			}
 		}
 	}
 
@@ -430,10 +468,12 @@ ORDER BY alias ASC`, e.ID)
 	_ = aliasRows.Close()
 
 	relRows, err := s.db.QueryContext(ctx, `
-SELECT id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at
-FROM relations
-WHERE (from_entity_id = ? OR to_entity_id = ?) AND deleted_at IS NULL
-ORDER BY updated_at DESC`, e.ID, e.ID)
+SELECT r.id, r.from_entity_id, r.relation_type, r.to_entity_id, r.metadata, r.device_id, r.updated_at, r.deleted_at
+FROM relations r
+JOIN entities fe ON fe.id = r.from_entity_id AND fe.deleted_at IS NULL
+JOIN entities te ON te.id = r.to_entity_id AND te.deleted_at IS NULL
+WHERE (r.from_entity_id = ? OR r.to_entity_id = ?) AND r.deleted_at IS NULL
+ORDER BY r.updated_at DESC`, e.ID, e.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -526,12 +566,65 @@ SELECT id FROM entities
 WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL
 LIMIT 1`, q).Scan(&entityID)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Unicode case-insensitive fallback for entity canonical_name.
+		targetFold := strings.ToLower(q)
+		erows, qerr := tx.QueryContext(ctx, `SELECT id, canonical_name FROM entities WHERE deleted_at IS NULL`)
+		if qerr != nil {
+			return qerr
+		}
+		for erows.Next() {
+			var rid, rname string
+			if serr := erows.Scan(&rid, &rname); serr != nil {
+				_ = erows.Close()
+				return serr
+			}
+			if strings.ToLower(rname) == targetFold {
+				entityID = rid
+				err = nil
+				break
+			}
+		}
+		if rerr := erows.Err(); rerr != nil {
+			_ = erows.Close()
+			return rerr
+		}
+		_ = erows.Close()
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		err = tx.QueryRowContext(ctx, `
 SELECT e.id
 FROM entities e
 JOIN entity_aliases a ON a.entity_id = e.id
 WHERE LOWER(a.alias) = LOWER(?) AND a.deleted_at IS NULL AND e.deleted_at IS NULL
 LIMIT 1`, q).Scan(&entityID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		targetFold := strings.ToLower(q)
+		arows, qerr := tx.QueryContext(ctx, `
+SELECT e.id, a.alias
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+		if qerr != nil {
+			return qerr
+		}
+		for arows.Next() {
+			var rid, ra string
+			if serr := arows.Scan(&rid, &ra); serr != nil {
+				_ = arows.Close()
+				return serr
+			}
+			if strings.ToLower(ra) == targetFold {
+				entityID = rid
+				err = nil
+				break
+			}
+		}
+		if rerr := arows.Err(); rerr != nil {
+			_ = arows.Close()
+			return rerr
+		}
+		_ = arows.Close()
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -556,31 +649,72 @@ LIMIT 1`, q).Scan(&entityID)
 	return tx.Commit()
 }
 
+func resolveEntityIDAndNameTx(ctx context.Context, tx *sql.Tx, nameOrAlias string) (string, string, error) {
+	q := strings.TrimSpace(nameOrAlias)
+	if q == "" {
+		return "", "", ErrNotFound
+	}
+	var id, name string
+	err := tx.QueryRowContext(ctx, `SELECT id, canonical_name FROM entities WHERE LOWER(canonical_name) = LOWER(?) AND deleted_at IS NULL LIMIT 1`, q).Scan(&id, &name)
+	if err == nil {
+		return id, name, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", err
+	}
+	targetFold := strings.ToLower(q)
+	rows, qerr := tx.QueryContext(ctx, `SELECT id, canonical_name FROM entities WHERE deleted_at IS NULL`)
+	if qerr != nil {
+		return "", "", qerr
+	}
+	for rows.Next() {
+		var rid, rname string
+		if serr := rows.Scan(&rid, &rname); serr != nil {
+			_ = rows.Close()
+			return "", "", serr
+		}
+		if strings.ToLower(rname) == targetFold {
+			_ = rows.Close()
+			return rid, rname, nil
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return "", "", rerr
+	}
+	_ = rows.Close()
+
+	arows, qerr := tx.QueryContext(ctx, `
+SELECT e.id, e.canonical_name, a.alias
+FROM entities e
+JOIN entity_aliases a ON a.entity_id = e.id
+WHERE a.deleted_at IS NULL AND e.deleted_at IS NULL`)
+	if qerr != nil {
+		return "", "", qerr
+	}
+	defer func() { _ = arows.Close() }()
+	for arows.Next() {
+		var rid, rname, ra string
+		if serr := arows.Scan(&rid, &rname, &ra); serr != nil {
+			return "", "", serr
+		}
+		if strings.ToLower(ra) == targetFold {
+			return rid, rname, nil
+		}
+	}
+	if rerr := arows.Err(); rerr != nil {
+		return "", "", rerr
+	}
+	return "", "", ErrNotFound
+}
+
 // AddRelation creates or updates a directed relation between two active entities
-// (resolved by canonical name or alias), rejecting self-loops and empty relation types.
+// (resolved by canonical name or alias) inside a single transaction, rejecting self-loops and empty relation types.
 func (s *CortexStore) AddRelation(ctx context.Context, in AddRelationInput) (*RelationView, error) {
 	relType := strings.TrimSpace(in.RelationType)
 	if relType == "" {
 		return nil, errors.New("relation type must not be empty")
 	}
-	fromDetail, err := s.GetEntity(ctx, in.From)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, fmt.Errorf("from entity %q: %w", in.From, ErrNotFound)
-		}
-		return nil, err
-	}
-	toDetail, err := s.GetEntity(ctx, in.To)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, fmt.Errorf("to entity %q: %w", in.To, ErrNotFound)
-		}
-		return nil, err
-	}
-	if fromDetail.Entity.ID == toDetail.Entity.ID {
-		return nil, errors.New("self-loop relations are not allowed")
-	}
-
 	meta := in.Metadata
 	if meta == nil {
 		meta = map[string]any{}
@@ -590,49 +724,96 @@ func (s *CortexStore) AddRelation(ctx context.Context, in AddRelationInput) (*Re
 		return nil, fmt.Errorf("marshal relation metadata: %w", err)
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	fromID, fromName, err := resolveEntityIDAndNameTx(ctx, tx, in.From)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("from entity %q: %w", in.From, ErrNotFound)
+		}
+		return nil, err
+	}
+	toID, toName, err := resolveEntityIDAndNameTx(ctx, tx, in.To)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("to entity %q: %w", in.To, ErrNotFound)
+		}
+		return nil, err
+	}
+	if fromID == toID {
+		return nil, errors.New("self-loop relations are not allowed")
+	}
+
 	now := NowUTC()
 	var existingID string
-	err = s.db.QueryRowContext(ctx, `
-SELECT id FROM relations
-WHERE from_entity_id = ? AND to_entity_id = ? AND LOWER(relation_type) = LOWER(?) AND deleted_at IS NULL
-LIMIT 1`, fromDetail.Entity.ID, toDetail.Entity.ID, relType).Scan(&existingID)
-	if err == nil {
-		if _, uerr := s.db.ExecContext(ctx, `
+	targetTypeFold := strings.ToLower(relType)
+	rrows, qerr := tx.QueryContext(ctx, `
+SELECT id, relation_type FROM relations
+WHERE from_entity_id = ? AND to_entity_id = ? AND deleted_at IS NULL`, fromID, toID)
+	if qerr != nil {
+		return nil, qerr
+	}
+	for rrows.Next() {
+		var rid, rt string
+		if serr := rrows.Scan(&rid, &rt); serr != nil {
+			_ = rrows.Close()
+			return nil, serr
+		}
+		if strings.ToLower(rt) == targetTypeFold {
+			existingID = rid
+			break
+		}
+	}
+	if rerr := rrows.Err(); rerr != nil {
+		_ = rrows.Close()
+		return nil, rerr
+	}
+	_ = rrows.Close()
+
+	if existingID != "" {
+		if _, uerr := tx.ExecContext(ctx, `
 UPDATE relations
 SET relation_type = ?, metadata = ?, device_id = ?, updated_at = ?
 WHERE id = ?`, relType, string(metaJSON), s.deviceID, now, existingID); uerr != nil {
 			return nil, fmt.Errorf("update relation: %w", uerr)
 		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 		return &RelationView{
 			ID:             existingID,
-			FromEntityID:   fromDetail.Entity.ID,
-			FromEntityName: fromDetail.Entity.CanonicalName,
+			FromEntityID:   fromID,
+			FromEntityName: fromName,
 			RelationType:   relType,
-			ToEntityID:     toDetail.Entity.ID,
-			ToEntityName:   toDetail.Entity.CanonicalName,
+			ToEntityID:     toID,
+			ToEntityName:   toName,
 			Metadata:       meta,
 			DeviceID:       s.deviceID,
 			UpdatedAt:      now,
 		}, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
 
 	id := NewULID()
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, NULL)`,
-		id, fromDetail.Entity.ID, relType, toDetail.Entity.ID, string(metaJSON), s.deviceID, now); err != nil {
+		id, fromID, relType, toID, string(metaJSON), s.deviceID, now); err != nil {
 		return nil, fmt.Errorf("insert relation: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return &RelationView{
 		ID:             id,
-		FromEntityID:   fromDetail.Entity.ID,
-		FromEntityName: fromDetail.Entity.CanonicalName,
+		FromEntityID:   fromID,
+		FromEntityName: fromName,
 		RelationType:   relType,
-		ToEntityID:     toDetail.Entity.ID,
-		ToEntityName:   toDetail.Entity.CanonicalName,
+		ToEntityID:     toID,
+		ToEntityName:   toName,
 		Metadata:       meta,
 		DeviceID:       s.deviceID,
 		UpdatedAt:      now,
@@ -869,6 +1050,33 @@ ORDER BY updated_at DESC
 LIMIT 1`, q).Scan(&ruleID)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		targetFold := strings.ToLower(q)
+		rrows, qerr := tx.QueryContext(ctx, `
+SELECT id, title FROM rules
+WHERE deleted_at IS NULL AND category NOT IN ('entity_review', 'refinement_review')
+ORDER BY updated_at DESC`)
+		if qerr != nil {
+			return qerr
+		}
+		for rrows.Next() {
+			var rid, rtitle string
+			if serr := rrows.Scan(&rid, &rtitle); serr != nil {
+				_ = rrows.Close()
+				return serr
+			}
+			if strings.ToLower(rtitle) == targetFold {
+				ruleID = rid
+				err = nil
+				break
+			}
+		}
+		if rerr := rrows.Err(); rerr != nil {
+			_ = rrows.Close()
+			return rerr
+		}
+		_ = rrows.Close()
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
@@ -923,22 +1131,25 @@ func (s *CortexStore) RecallWithMatch(ctx context.Context, query, recordType str
 
 	trimmed := strings.TrimSpace(query)
 	if trimmed != "" && (rt == "all" || rt == "entity") {
+		targetFold := strings.ToLower(trimmed)
 		rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT e.id, e.canonical_name, e.type, e.summary, e.attributes, e.source
+SELECT DISTINCT e.id, e.canonical_name, e.type, e.summary, e.attributes, e.source, COALESCE(a.alias, '')
 FROM entities e
 LEFT JOIN entity_aliases a ON a.entity_id = e.id AND a.deleted_at IS NULL
-WHERE e.deleted_at IS NULL
-  AND (LOWER(e.canonical_name) = LOWER(?) OR LOWER(a.alias) = LOWER(?))`, trimmed, trimmed)
+WHERE e.deleted_at IS NULL`)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var (
-				id, name, typ, sum, attrRaw, src string
+				id, name, typ, sum, attrRaw, src, alias string
 			)
-			if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src); err != nil {
+			if err := rows.Scan(&id, &name, &typ, &sum, &attrRaw, &src, &alias); err != nil {
 				_ = rows.Close()
 				return nil, err
+			}
+			if strings.ToLower(name) != targetFold && strings.ToLower(alias) != targetFold {
+				continue
 			}
 			attrs := map[string]string{}
 			if attrRaw != "" {
@@ -962,6 +1173,13 @@ WHERE e.deleted_at IS NULL
 		_ = rows.Close()
 	}
 
+	sqlLimit := limit * 4
+	if sqlLimit < 20 {
+		sqlLimit = 20
+	}
+	if sqlLimit > 1000 {
+		sqlLimit = 1000
+	}
 	_, quotedTokens := FilterFTSQueryTokens(query)
 	if len(quotedTokens) > 0 {
 		runFTS := func(matchExpr string) (int, error) {
@@ -973,7 +1191,9 @@ FROM cortex_fts
 JOIN entities e ON e.id = cortex_fts.record_id
 WHERE cortex_fts MATCH ?
   AND cortex_fts.record_type = 'entity'
-  AND e.deleted_at IS NULL`, matchExpr)
+  AND e.deleted_at IS NULL
+ORDER BY bm25(cortex_fts) ASC
+LIMIT ?`, matchExpr, sqlLimit)
 				if err != nil {
 					return 0, fmt.Errorf("fts entity recall: %w", err)
 				}
@@ -1194,7 +1414,11 @@ func (s *CortexStore) RebuildCortexFTS(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func rebuildCortexFTSTx(ctx context.Context, tx *sql.Tx) error {
+func rebuildCortexFTSE(ctx context.Context, tx sqlExecQueryer) error {
+	return rebuildCortexFTSTx(ctx, tx)
+}
+
+func rebuildCortexFTSTx(ctx context.Context, tx sqlExecQueryer) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts`); err != nil {
 		return err
 	}
@@ -1253,7 +1477,7 @@ WHERE deleted_at IS NULL AND status = 'active' AND category NOT IN ('entity_revi
 	return nil
 }
 
-func syncEntityFTSTx(ctx context.Context, tx *sql.Tx, entityID string) error {
+func syncEntityFTSTx(ctx context.Context, tx sqlExecQueryer, entityID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts WHERE record_id = ? AND record_type = 'entity'`, entityID); err != nil {
 		return err
 	}
@@ -1311,7 +1535,7 @@ VALUES(?, 'entity', ?, ?, ?)`, entityID, name, body, strings.Join(tags, " "))
 	return err
 }
 
-func syncRuleFTSTx(ctx context.Context, tx *sql.Tx, ruleID string) error {
+func syncRuleFTSTx(ctx context.Context, tx sqlExecQueryer, ruleID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cortex_fts WHERE record_id = ? AND record_type = 'rule'`, ruleID); err != nil {
 		return err
 	}
@@ -1370,7 +1594,7 @@ LIMIT 1`, category, strings.TrimSpace(title), strings.TrimSpace(scope)).Scan(
 	return &r, nil
 }
 
-// FindRuleByIDOrTitle looks up an active non-internal rule by ID or case-insensitive title.
+// FindRuleByIDOrTitle looks up an active non-internal rule by ID or Unicode case-insensitive title.
 func (s *CortexStore) FindRuleByIDOrTitle(ctx context.Context, idOrTitle string) (*Rule, error) {
 	q := strings.TrimSpace(idOrTitle)
 	if q == "" {
@@ -1381,19 +1605,43 @@ func (s *CortexStore) FindRuleByIDOrTitle(ctx context.Context, idOrTitle string)
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
 FROM rules
 WHERE deleted_at IS NULL
+  AND status = 'active'
   AND category NOT IN ('entity_review', 'refinement_review')
-  AND (id = ? OR LOWER(title) = LOWER(?))
-ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC
-LIMIT 1`, q, q, q).Scan(
+  AND id = ?
+LIMIT 1`, q).Scan(
 		&r.ID, &r.Category, &r.Title, &r.Content, &r.Scope, &r.Confidence, &r.Source, &r.Status, &r.DeviceID, &r.CreatedAt, &r.UpdatedAt,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	if err == nil {
+		return &r, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	targetFold := strings.ToLower(q)
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at
+FROM rules
+WHERE deleted_at IS NULL
+  AND status = 'active'
+  AND category NOT IN ('entity_review', 'refinement_review')
+ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cand Rule
+		if serr := rows.Scan(&cand.ID, &cand.Category, &cand.Title, &cand.Content, &cand.Scope, &cand.Confidence, &cand.Source, &cand.Status, &cand.DeviceID, &cand.CreatedAt, &cand.UpdatedAt); serr != nil {
+			return nil, serr
+		}
+		if strings.ToLower(cand.Title) == targetFold {
+			return &cand, nil
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, rerr
+	}
+	return nil, ErrNotFound
 }
 
 // GetRuleByID returns any non-deleted rule by ID (including internal review rows).
@@ -1565,8 +1813,11 @@ func (s *CortexStore) OptimizeFTS(ctx context.Context) error {
 	return err
 }
 
-// ExportSnapshot exports all entities, entity_aliases, relations, and rules including tombstones.
-func (s *CortexStore) ExportSnapshot(ctx context.Context) (*SyncSnapshotData, error) {
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func exportSnapshotQ(ctx context.Context, q queryer) (*SyncSnapshotData, error) {
 	out := &SyncSnapshotData{
 		Entities:  []Entity{},
 		Aliases:   []EntityAlias{},
@@ -1574,7 +1825,7 @@ func (s *CortexStore) ExportSnapshot(ctx context.Context) (*SyncSnapshotData, er
 		Rules:     []Rule{},
 	}
 
-	entRows, err := s.db.QueryContext(ctx, `
+	entRows, err := q.QueryContext(ctx, `
 SELECT id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at
 FROM entities
 ORDER BY id ASC`)
@@ -1607,7 +1858,7 @@ ORDER BY id ASC`)
 	}
 	_ = entRows.Close()
 
-	aliasRows, err := s.db.QueryContext(ctx, `
+	aliasRows, err := q.QueryContext(ctx, `
 SELECT alias, entity_id, updated_at, device_id, deleted_at
 FROM entity_aliases
 ORDER BY alias ASC`)
@@ -1635,7 +1886,7 @@ ORDER BY alias ASC`)
 	}
 	_ = aliasRows.Close()
 
-	relRows, err := s.db.QueryContext(ctx, `
+	relRows, err := q.QueryContext(ctx, `
 SELECT id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at
 FROM relations
 ORDER BY id ASC`)
@@ -1668,7 +1919,7 @@ ORDER BY id ASC`)
 	}
 	_ = relRows.Close()
 
-	ruleRows, err := s.db.QueryContext(ctx, `
+	ruleRows, err := q.QueryContext(ctx, `
 SELECT id, category, title, content, scope, confidence, source, status, device_id, created_at, updated_at, deleted_at
 FROM rules
 ORDER BY id ASC`)
@@ -1699,21 +1950,112 @@ ORDER BY id ASC`)
 	return out, nil
 }
 
+// ExportSnapshot exports all entities, entity_aliases, relations, and rules including tombstones
+// from a consistent read-only transaction.
+func (s *CortexStore) ExportSnapshot(ctx context.Context) (*SyncSnapshotData, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return exportSnapshotQ(ctx, tx)
+}
+
+// MergeAndApplySnapshot exports local state, executes mergeFn, and applies the merged snapshot
+// inside a single write transaction so concurrent local writes cannot be corrupted or reverted.
+func (s *CortexStore) MergeAndApplySnapshot(ctx context.Context, mergeFn func(local *SyncSnapshotData) (*MergedSnapshotData, error), metaKey string) error {
+	if metaKey == "device_id" {
+		return errors.New("refusing to overwrite local device_id via sync_meta")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	local, err := exportSnapshotQ(ctx, conn)
+	if err != nil {
+		return err
+	}
+	merged, err := mergeFn(local)
+	if err != nil {
+		return err
+	}
+	if merged == nil {
+		if metaKey != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO sync_meta(key, value) VALUES(?, ?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, metaKey, NowUTC()); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+
+	if err := applyMergedSnapshotExec(ctx, conn, merged, metaKey); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // ApplyMergedSnapshot writes a merged snapshot in an FK-safe 5-step transaction
 // while preserving PRAGMA foreign_keys=ON and never overwriting local device_id.
 func (s *CortexStore) ApplyMergedSnapshot(ctx context.Context, merged *MergedSnapshotData, metaKey string) error {
 	if merged == nil {
 		return nil
 	}
+	if metaKey == "device_id" {
+		return errors.New("refusing to overwrite local device_id via sync_meta")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := applyMergedSnapshotTx(ctx, tx, merged, metaKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	// Step 1: Temporarily rename ALL existing entity rows so mutual swaps, cycles, and
-	// ID-ordered renames cannot trigger UNIQUE(canonical_name) collisions or ON DELETE CASCADE.
-	if _, err := tx.ExecContext(ctx, `UPDATE entities SET canonical_name = '__remap_' || id`); err != nil {
+type sqlExecQueryer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func applyMergedSnapshotExec(ctx context.Context, tx sqlExecQueryer, merged *MergedSnapshotData, metaKey string) error {
+	return applyMergedSnapshotCore(ctx, tx, merged, metaKey)
+}
+
+func applyMergedSnapshotTx(ctx context.Context, tx *sql.Tx, merged *MergedSnapshotData, metaKey string) error {
+	return applyMergedSnapshotCore(ctx, tx, merged, metaKey)
+}
+
+func applyMergedSnapshotCore(ctx context.Context, tx sqlExecQueryer, merged *MergedSnapshotData, metaKey string) error {
+	remapPrefix := "__remap_" + NewULID() + "_"
+
+	// Step 1: Temporarily rename ALL existing entity rows using a unique per-tx prefix so
+	// mutual swaps, cycles, and literal "__remap_*" names cannot collide.
+	if _, err := tx.ExecContext(ctx, `UPDATE entities SET canonical_name = ? || id`, remapPrefix); err != nil {
 		return fmt.Errorf("step 1 rename entities: %w", err)
 	}
 
@@ -1838,7 +2180,15 @@ ON CONFLICT(id) DO UPDATE SET
 		}
 	}
 
-	if err := rebuildCortexFTSTx(ctx, tx); err != nil {
+	var orphanedRemap int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM entities WHERE canonical_name LIKE ?`, remapPrefix+"%").Scan(&orphanedRemap); err != nil {
+		return fmt.Errorf("step 4 verify remap cleanup: %w", err)
+	}
+	if orphanedRemap > 0 {
+		return fmt.Errorf("step 4 invariant failed: %d entity row(s) remained unmapped", orphanedRemap)
+	}
+
+	if err := rebuildCortexFTSE(ctx, tx); err != nil {
 		return fmt.Errorf("step 5 rebuild cortex_fts: %w", err)
 	}
 	if metaKey != "" {
@@ -1849,5 +2199,5 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, metaKey, NowUTC()); err !=
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }

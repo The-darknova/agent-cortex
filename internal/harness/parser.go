@@ -38,10 +38,7 @@ func ParseHarnessJSONLine(line, defaultRole, defaultTool string, defaultExit *in
 			if strings.TrimSpace(contentStr) == "" {
 				return nil, meta, true
 			}
-			role := firstNonEmptyJSONString(raw, "role")
-			if role == "" {
-				role = defaultRole
-			}
+			role := normalizeRole(firstNonEmptyJSONString(raw, "role"), defaultRole)
 			tool := firstNonEmptyJSONString(raw, "tool_name")
 			if tool == "" {
 				tool = defaultTool
@@ -55,9 +52,9 @@ func ParseHarnessJSONLine(line, defaultRole, defaultTool string, defaultExit *in
 			}
 			ec := defaultExit
 			if eRaw, ok := raw["exit_code"]; ok {
-				var n int
-				if json.Unmarshal(eRaw, &n) == nil {
-					ec = &n
+				var n *int
+				if json.Unmarshal(eRaw, &n) == nil && n != nil {
+					ec = n
 				}
 			}
 			return []store.ChunkInput{{

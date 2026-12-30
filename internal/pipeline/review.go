@@ -31,6 +31,12 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 		_, err := cs.UpdateRule(ctx, item.ID, "", "", "", "rejected", "", nil)
 		return err
 	case "approve", "edit":
+		if item.Status != "pending_review" {
+			return fmt.Errorf("review item %q is not pending_review (status=%s)", item.ID, item.Status)
+		}
+		if action == "edit" && strings.TrimSpace(editedContent) == "" {
+			return errors.New("edited content must not be empty")
+		}
 	default:
 		return fmt.Errorf("invalid review action %q", action)
 	}
@@ -78,6 +84,9 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 			sumPtr = &s
 		}
 		conf := cand.Confidence
+		if existing != nil && existing.Entity.Source == "user_direct" {
+			conf = existing.Entity.Confidence
+		}
 		if _, err := cs.SetEntity(ctx, store.SetEntityInput{
 			CanonicalName: targetName,
 			Type:          entType,
@@ -106,10 +115,12 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 			r, err := cs.FindRuleByIDOrTitle(ctx, ref.TargetNameOrID)
 			if err == nil {
 				src := "digest_reviewed"
+				rconf := conf
 				if r.Source == "user_direct" {
 					src = "user_direct"
+					rconf = r.Confidence
 				}
-				if _, uerr := cs.UpdateRule(ctx, r.ID, "", updated, "", "active", src, &conf); uerr != nil {
+				if _, uerr := cs.UpdateRule(ctx, r.ID, "", updated, "", "active", src, &rconf); uerr != nil {
 					return uerr
 				}
 			} else if errors.Is(err, store.ErrNotFound) {
@@ -131,11 +142,13 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 			var entType string
 			canonical := ref.TargetNameOrID
 			src := "digest_reviewed"
+			econf := conf
 			if existing, err := cs.GetEntity(ctx, ref.TargetNameOrID); err == nil {
 				canonical = existing.Entity.CanonicalName
 				entType = existing.Entity.Type
 				if existing.Entity.Source == "user_direct" {
 					src = "user_direct"
+					econf = existing.Entity.Confidence
 				}
 			} else if !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -144,7 +157,7 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 				CanonicalName: canonical,
 				Type:          entType,
 				Summary:       &updated,
-				Confidence:    &conf,
+				Confidence:    &econf,
 				Source:        src,
 			}); err != nil {
 				return err
@@ -166,6 +179,7 @@ func ResolveReviewItem(ctx context.Context, cs *store.CortexStore, item *store.R
 			src := "digest_reviewed"
 			if existing.Source == "user_direct" {
 				src = "user_direct"
+				conf = existing.Confidence
 			}
 			if _, uerr := cs.UpdateRule(ctx, existing.ID, item.Title, newContent, item.Scope, "active", src, &conf); uerr != nil {
 				return uerr

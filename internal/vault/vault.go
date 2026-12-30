@@ -1,18 +1,23 @@
 package vault
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/The-darknova/agent-cortex/internal/store"
 )
+
+const MaxVaultFileBytes = 32 * 1024 * 1024
 
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
@@ -59,33 +64,60 @@ type Vault struct {
 // ValidateKey enforces docs/SPEC.md §3.3 key format (`^[A-Za-z0-9_.-]+$`).
 func ValidateKey(key string) error {
 	if !keyPattern.MatchString(key) {
-		return fmt.Errorf("invalid secret key %q: must match ^[A-Za-z0-9_.-]+$", key)
+		if strings.Contains(key, "=") {
+			return errors.New("invalid secret key: must match ^[A-Za-z0-9_.-]+$ (do not pass KEY=VALUE as the key name)")
+		}
+		return errors.New("invalid secret key: must match ^[A-Za-z0-9_.-]+$")
 	}
 	return nil
 }
 
 // Open unlocks an existing vault.enc or initializes an in-memory vault when CreateIfMissing is true.
 func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
-	info, statErr := os.Stat(path)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat vault %q: %w", path, statErr)
+	warnW := opts.WarnWriter
+	if warnW == nil {
+		warnW = os.Stderr
 	}
 
-	exists := statErr == nil && !info.IsDir()
-	if !exists && !opts.CreateIfMissing {
-		return nil, fmt.Errorf("vault %q: %w", path, os.ErrNotExist)
-	}
-	if exists && info.Mode().Perm()&0o077 != 0 {
-		warnW := opts.WarnWriter
-		if warnW == nil {
-			warnW = os.Stderr
+	f, openErr := OpenNoFollowRead(path)
+	exists := false
+	var blob []byte
+	if openErr != nil {
+		if !errors.Is(openErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("open vault %q: %w", path, openErr)
 		}
-		_, _ = fmt.Fprintf(warnW, "warning: vault %q has overly permissive mode %04o; run chmod 600 %q\n", path, info.Mode().Perm(), path)
+		if !opts.CreateIfMissing {
+			return nil, fmt.Errorf("vault %q: %w", path, os.ErrNotExist)
+		}
+	} else {
+		defer func() { _ = f.Close() }()
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, fmt.Errorf("stat vault %q: %w", path, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("vault %q is not a regular file", path)
+		}
+		exists = true
+		if info.Mode().Perm()&0o077 != 0 {
+			_, _ = fmt.Fprintf(warnW, "warning: vault %q has overly permissive mode %04o; run chmod 600 %q\n", path, info.Mode().Perm(), path)
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(f, MaxVaultFileBytes+1))
+		if rerr != nil {
+			return nil, fmt.Errorf("read vault %q: %w", path, rerr)
+		}
+		if len(raw) > MaxVaultFileBytes {
+			return nil, fmt.Errorf("vault %q exceeds maximum supported size (%d bytes)", path, MaxVaultFileBytes)
+		}
+		blob = raw
 	}
 
 	if !exists {
 		createOpts := opts
 		createOpts.Creating = true
+		if createOpts.WarnWriter == nil {
+			createOpts.WarnWriter = warnW
+		}
 		pw, _, err := ResolvePassphrase(createOpts)
 		if err != nil {
 			return nil, err
@@ -101,15 +133,12 @@ func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
 		}, nil
 	}
 
+	if opts.WarnWriter == nil {
+		opts.WarnWriter = warnW
+	}
 	pw, fromTTY, err := ResolvePassphrase(opts)
 	if err != nil {
 		return nil, err
-	}
-
-	blob, err := os.ReadFile(path)
-	if err != nil {
-		clear(pw)
-		return nil, fmt.Errorf("read vault %q: %w", path, err)
 	}
 
 	plaintext, err := EnvelopeDecrypt(blob, pw)
@@ -123,19 +152,30 @@ func Open(path, deviceID string, opts PassphraseOptions) (*Vault, error) {
 	defer clear(plaintext)
 
 	var payload VaultPayload
-	if err := json.Unmarshal(plaintext, &payload); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(plaintext))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil {
 		clear(pw)
 		return nil, fmt.Errorf("decode vault payload: %w", err)
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		clear(pw)
+		return nil, errors.New("decode vault payload: unexpected trailing data")
+	}
 	if payload.Version == 0 {
 		payload.Version = 1
+	} else if payload.Version > 1 {
+		clear(pw)
+		return nil, fmt.Errorf("unsupported vault payload version %d (upgrade cortex)", payload.Version)
 	}
 	if payload.Entries == nil {
 		payload.Entries = make(map[string]VaultEntry)
 	}
 
 	if fromTTY && opts.UnlockMethod == "os_keyring" && opts.Keyring != nil {
-		_ = opts.Keyring.Set(KeyringService, KeyringAccount, string(pw))
+		if kerr := opts.Keyring.Set(KeyringService, KeyringAccount, string(pw)); kerr != nil {
+			_, _ = fmt.Fprintf(warnW, "warning: failed to cache vault passphrase in OS keyring: %v\n", kerr)
+		}
 	}
 
 	return &Vault{
@@ -176,7 +216,7 @@ func (v *Vault) Set(key, value, scope, desc string, allowedBins []string, hasSco
 		DeviceID:  v.deviceID,
 		DeletedAt: "",
 	}
-	if exists {
+	if exists && existing.DeletedAt == "" {
 		entry.Scope = existing.Scope
 		entry.Description = existing.Description
 		entry.AllowedBins = append([]string(nil), existing.AllowedBins...)
@@ -306,11 +346,17 @@ func (v *Vault) RotatePassphrase(newPassphrase []byte) error {
 
 func (v *Vault) saveWithPassphrase(pw []byte) error {
 	dir := filepath.Dir(v.path)
+	dirExisted := false
+	if _, err := os.Stat(dir); err == nil {
+		dirExisted = true
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create vault dir %q: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("chmod vault dir %q: %w", dir, err)
+	if !dirExisted {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("chmod vault dir %q: %w", dir, err)
+		}
 	}
 
 	plaintext, err := json.Marshal(v.payload)
@@ -328,7 +374,7 @@ func (v *Vault) saveWithPassphrase(pw []byte) error {
 }
 
 // WriteFileAtomic writes data to a temporary file in the same directory, fsyncs it,
-// sets mode, and atomically renames it over dst.
+// sets mode, atomically renames it over dst, and fsyncs the parent directory.
 func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(dst)
 	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
@@ -361,7 +407,10 @@ func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename %q -> %q: %w", tmpPath, dst, err)
 	}
-	_ = os.Chmod(dst, mode)
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 	return nil
 }
 
@@ -444,16 +493,23 @@ func parseDotEnvValue(raw string) (string, error) {
 		}
 		rest := strings.TrimSpace(v[closeIdx+1:])
 		if rest != "" && !strings.HasPrefix(rest, "#") {
-			return "", fmt.Errorf("unexpected trailing characters after closing quote: %q", rest)
+			return "", errors.New("unexpected trailing characters after closing quote")
 		}
 		return b.String(), nil
 	}
 
 	// Unquoted value: strip inline comment (# preceded by whitespace or at start).
 	for i := 0; i < len(v); i++ {
-		if v[i] == '#' && (i == 0 || unicode.IsSpace(rune(v[i-1]))) {
-			v = v[:i]
-			break
+		if v[i] == '#' {
+			if i == 0 {
+				v = v[:i]
+				break
+			}
+			r, _ := utf8.DecodeLastRuneInString(v[:i])
+			if unicode.IsSpace(r) {
+				v = v[:i]
+				break
+			}
 		}
 	}
 	return strings.TrimSpace(v), nil

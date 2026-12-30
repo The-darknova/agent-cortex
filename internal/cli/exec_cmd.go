@@ -64,6 +64,7 @@ func newExecCmd(app *App) *cobra.Command {
 						AllowInteractive: true,
 						Keyring:          app.keyring(),
 						TTY:              app.tty(),
+						WarnWriter:       app.Stderr,
 					})
 				},
 				Stdin:  app.Stdin,

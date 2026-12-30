@@ -31,7 +31,12 @@ func NewTursoBackend(cfg config.SyncConfig, passFn PassphraseProvider) *TursoBac
 	return &TursoBackend{
 		cfg:    cfg,
 		passFn: passFn,
-		HTTP:   &http.Client{Timeout: 30 * time.Second},
+		HTTP: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -87,29 +92,58 @@ func (b *TursoBackend) endpoint() (string, string, error) {
 	if raw == "" {
 		return "", "", errors.New("sync.turso_url is not configured")
 	}
-	if strings.HasPrefix(raw, "libsql://") {
-		raw = "https://" + strings.TrimPrefix(raw, "libsql://")
-	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" {
 		return "", "", fmt.Errorf("invalid sync.turso_url %q", b.cfg.TursoURL)
 	}
+	if strings.EqualFold(parsed.Scheme, "libsql") {
+		parsed.Scheme = "https"
+	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", "", fmt.Errorf("unsupported sync.turso_url scheme %q", parsed.Scheme)
 	}
-	raw = strings.TrimRight(raw, "/") + "/v2/pipeline"
+	if parsed.User != nil {
+		return "", "", errors.New("sync.turso_url must not contain userinfo")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", "", errors.New("sync.turso_url must not contain query or fragment")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/v2/pipeline"
 
 	token := ""
 	if b.cfg.TursoAuthTokenEnv != "" {
 		token = strings.TrimSpace(os.Getenv(b.cfg.TursoAuthTokenEnv))
 	}
-	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) && token != "" {
-		return "", "", fmt.Errorf("refusing to send Turso auth token over plaintext HTTP to %q (use https:// or libsql://)", parsed.Host)
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return "", "", fmt.Errorf("refusing plaintext HTTP Turso URL %q (use https:// or libsql://)", parsed.Host)
 	}
 	if token == "" && parsed.Scheme == "https" {
 		return "", "", fmt.Errorf("missing Turso auth token in env %s", b.cfg.TursoAuthTokenEnv)
 	}
-	return raw, token, nil
+	return parsed.String(), token, nil
+}
+
+func validateTursoBaseURL(origEndpoint, baseURL string) (string, error) {
+	origU, err := url.Parse(origEndpoint)
+	if err != nil {
+		return "", err
+	}
+	baseU, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || baseU.Host == "" {
+		return "", fmt.Errorf("turso returned invalid base_url %q", baseURL)
+	}
+	if baseU.User != nil || baseU.RawQuery != "" || baseU.Fragment != "" {
+		return "", fmt.Errorf("turso returned unsafe base_url %q", baseURL)
+	}
+	if baseU.Scheme != origU.Scheme || !strings.EqualFold(baseU.Host, origU.Host) {
+		return "", fmt.Errorf("turso base_url origin %s://%s does not match configured origin %s://%s",
+			baseU.Scheme, baseU.Host, origU.Scheme, origU.Host)
+	}
+	if baseU.Scheme == "http" && !isLoopbackHost(baseU.Hostname()) {
+		return "", fmt.Errorf("turso base_url refused non-loopback HTTP %q", baseURL)
+	}
+	baseU.Path = strings.TrimRight(baseU.Path, "/") + "/v2/pipeline"
+	return baseU.String(), nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -158,7 +192,12 @@ func (b *TursoBackend) execStream(ctx context.Context, endpoint, token, baton st
 
 	client := b.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -166,9 +205,12 @@ func (b *TursoBackend) execStream(ctx context.Context, endpoint, token, baton st
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteBlobBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(respBytes) > maxRemoteBlobBytes {
+		return nil, fmt.Errorf("turso response exceeds maximum supported size (%d bytes)", maxRemoteBlobBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("turso HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
@@ -270,6 +312,13 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 		}
 	}
 
+	if expected != nil && expected.ManifestJSON != "" && !b.cfg.EncryptRemoteDB {
+		var prev Manifest
+		if jerr := json.Unmarshal([]byte(expected.ManifestJSON), &prev); jerr == nil && prev.Encrypted {
+			return errors.New("refusing plaintext downgrade: remote manifest is encrypted while local sync.encrypt_remote_db is false")
+		}
+	}
+
 	step1 := []hranaStmt{
 		{SQL: `BEGIN IMMEDIATE`},
 		manifestStmt,
@@ -277,11 +326,23 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 	if !b.cfg.EncryptRemoteDB {
 		// Read existing entity IDs/names inside the locked transaction to avoid TOCTOU races.
 		step1 = append(step1, hranaStmt{SQL: `SELECT id, canonical_name FROM entities`})
+	} else {
+		// Check whether legacy plaintext tables exist so we can purge them on false->true transition.
+		step1 = append(step1, hranaStmt{SQL: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('entities','entity_aliases','relations','rules')`})
 	}
 
 	resp1, err := b.execStream(ctx, endpoint, token, "", step1, false)
 	if resp1 != nil && resp1.BaseURL != "" {
-		endpoint = strings.TrimRight(resp1.BaseURL, "/") + "/v2/pipeline"
+		validatedBase, verr := validateTursoBaseURL(endpoint, resp1.BaseURL)
+		if verr != nil {
+			if resp1.Baton != "" {
+				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_, _ = b.execStream(rbCtx, endpoint, token, resp1.Baton, []hranaStmt{{SQL: `ROLLBACK`}}, true)
+				cancel()
+			}
+			return verr
+		}
+		endpoint = validatedBase
 	}
 	baton := ""
 	if resp1 != nil {
@@ -289,7 +350,10 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 	}
 	rollback := func() {
 		if baton != "" {
-			_, _ = b.execStream(ctx, endpoint, token, baton, []hranaStmt{{SQL: `ROLLBACK`}}, true)
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = b.execStream(rbCtx, endpoint, token, baton, []hranaStmt{{SQL: `ROLLBACK`}}, true)
+			baton = ""
 		}
 	}
 	if err != nil {
@@ -308,9 +372,24 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 		}
 	}
 
-	// Step 2: apply all blob/row writes and COMMIT on the same interactive Hrana stream.
+	// Step 2: apply all blob/row writes on the same interactive Hrana stream, then COMMIT + close separately.
 	var writeStmts []hranaStmt
 	if b.cfg.EncryptRemoteDB {
+		for _, r := range getRows(resp1, 2) {
+			if len(r) == 0 {
+				continue
+			}
+			switch tbl := valStr(r[0]); tbl {
+			case "relations":
+				writeStmts = append(writeStmts, hranaStmt{SQL: `DELETE FROM relations`})
+			case "entity_aliases":
+				writeStmts = append(writeStmts, hranaStmt{SQL: `DELETE FROM entity_aliases`})
+			case "entities":
+				writeStmts = append(writeStmts, hranaStmt{SQL: `DELETE FROM entities`})
+			case "rules":
+				writeStmts = append(writeStmts, hranaStmt{SQL: `DELETE FROM rules`})
+			}
+		}
 		writeStmts = append(writeStmts, hranaStmt{
 			SQL: `INSERT INTO cortex_sync_blobs(id, payload_b64, updated_at, device_id) VALUES('primary', ?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload_b64=excluded.payload_b64, updated_at=excluded.updated_at, device_id=excluded.device_id`,
 			Args: []hranaValue{
@@ -321,10 +400,10 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 		})
 	} else {
 		desiredByID := make(map[string]string, len(snapshot.Entities))
-		desiredByName := make(map[string]string, len(snapshot.Entities))
+		desiredByNameFold := make(map[string]string, len(snapshot.Entities))
 		for _, e := range snapshot.Entities {
 			desiredByID[e.ID] = e.CanonicalName
-			desiredByName[e.CanonicalName] = e.ID
+			desiredByNameFold[strings.ToLower(strings.TrimSpace(e.CanonicalName))] = e.ID
 		}
 		var staleIDs []string
 		for _, r := range getRows(resp1, 2) {
@@ -335,7 +414,9 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 			if newName, sameID := desiredByID[rid]; sameID && newName == rname {
 				continue
 			}
-			if _, nameConflict := desiredByName[rname]; nameConflict {
+			if _, nameConflict := desiredByNameFold[strings.ToLower(strings.TrimSpace(rname))]; nameConflict {
+				staleIDs = append(staleIDs, rid)
+			} else if _, stillExists := desiredByID[rid]; !stillExists {
 				staleIDs = append(staleIDs, rid)
 			}
 		}
@@ -348,7 +429,11 @@ func (b *TursoBackend) pushConditional(ctx context.Context, snapshot *SyncSnapsh
 			)
 		}
 		for _, e := range snapshot.Entities {
-			attrJSON, _ := json.Marshal(e.Attributes)
+			attrs := e.Attributes
+			if attrs == nil {
+				attrs = map[string]string{}
+			}
+			attrJSON, _ := json.Marshal(attrs)
 			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO entities(id, canonical_name, type, summary, attributes, confidence, source, device_id, created_at, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -371,7 +456,11 @@ ON CONFLICT(alias) DO UPDATE SET entity_id=excluded.entity_id, updated_at=exclud
 			})
 		}
 		for _, r := range snapshot.Relations {
-			metaJSON, _ := json.Marshal(r.Metadata)
+			meta := r.Metadata
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			metaJSON, _ := json.Marshal(meta)
 			writeStmts = append(writeStmts, hranaStmt{
 				SQL: `INSERT INTO relations(id, from_entity_id, relation_type, to_entity_id, metadata, device_id, updated_at, deleted_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -406,17 +495,29 @@ ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, 
 				textVal(snapshot.DeviceID),
 			},
 		})
+	} else {
+		writeStmts = append(writeStmts, hranaStmt{
+			SQL: `DELETE FROM cortex_vault_blobs WHERE id = 'primary'`,
+		})
 	}
 
-	writeStmts = append(writeStmts, hranaStmt{SQL: `COMMIT`})
-	resp2, err := b.execStream(ctx, endpoint, token, baton, writeStmts, true)
+	resp2, err := b.execStream(ctx, endpoint, token, baton, writeStmts, false)
+	if resp2 != nil && resp2.Baton != "" {
+		baton = resp2.Baton
+	}
 	if err != nil {
-		if resp2 != nil && resp2.Baton != "" {
-			baton = resp2.Baton
+		rollback()
+		return err
+	}
+	resp3, err := b.execStream(ctx, endpoint, token, baton, []hranaStmt{{SQL: `COMMIT`}}, true)
+	if err != nil {
+		if resp3 != nil && resp3.Baton != "" {
+			baton = resp3.Baton
 		}
 		rollback()
 		return err
 	}
+	baton = ""
 	return nil
 }
 
@@ -462,6 +563,9 @@ func (b *TursoBackend) Pull(ctx context.Context) (*RemoteState, error) {
 
 	if b.cfg.EncryptRemoteDB && hasManifest && !manifest.Encrypted {
 		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
+	}
+	if !b.cfg.EncryptRemoteDB && hasManifest && manifest.Encrypted {
+		return nil, errors.New("remote Turso database is encrypted (manifest.encrypted is true); set sync.encrypt_remote_db = true to pull")
 	}
 
 	if rows := getRows(resp, 1); len(rows) > 0 && len(rows[0]) >= 2 {

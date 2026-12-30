@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/store"
@@ -82,21 +84,57 @@ func (m *Manager) pullState(ctx context.Context) (*SyncSummary, *RemoteState, er
 		Timestamp: store.NowUTC(),
 	}
 
+	if remote != nil && remote.UpdatedAt != "" {
+		metaKey := "last_remote_updated_at_" + m.backend.Name()
+		if prev, ok, _ := m.cs.GetSyncMeta(ctx, metaKey); ok && prev != "" {
+			if prevNorm, e1 := store.NormalizeTimestamp(prev); e1 == nil {
+				if curNorm, e2 := store.NormalizeTimestamp(remote.UpdatedAt); e2 == nil && curNorm < prevNorm {
+					return nil, nil, fmt.Errorf("refusing remote rollback: %s manifest updated_at %s is older than previously seen %s", m.backend.Name(), curNorm, prevNorm)
+				}
+			}
+		}
+	}
+
 	if remote != nil && remote.Snapshot != nil {
-		local, err := m.exportLocalSnapshot(ctx)
+		err = m.cs.MergeAndApplySnapshot(ctx, func(localData *store.SyncSnapshotData) (*store.MergedSnapshotData, error) {
+			local := &SyncSnapshot{
+				SchemaVersion: SnapshotSchemaVersion,
+				ExportedAt:    store.NowUTC(),
+				DeviceID:      m.cs.DeviceID(),
+				Entities:      localData.Entities,
+				Aliases:       localData.Aliases,
+				Relations:     localData.Relations,
+				Rules:         localData.Rules,
+			}
+			merged := MergeSnapshots(local, remote.Snapshot)
+			summary.Entities = len(merged.Entities)
+			summary.Aliases = len(merged.Aliases)
+			summary.Relations = len(merged.Relations)
+			summary.Rules = len(merged.Rules)
+			return merged, nil
+		}, "last_pull_at")
 		if err != nil {
 			return nil, nil, err
 		}
-		merged := MergeSnapshots(local, remote.Snapshot)
-		if err := m.cs.ApplyMergedSnapshot(ctx, merged, "last_pull_at"); err != nil {
-			return nil, nil, err
-		}
-		summary.Entities = len(merged.Entities)
-		summary.Aliases = len(merged.Aliases)
-		summary.Relations = len(merged.Relations)
-		summary.Rules = len(merged.Rules)
 	} else {
 		_ = m.cs.SetSyncMeta(ctx, "last_pull_at", summary.Timestamp)
+	}
+	if remote != nil && remote.UpdatedAt != "" {
+		metaKey := "last_remote_updated_at_" + m.backend.Name()
+		prev, ok, _ := m.cs.GetSyncMeta(ctx, metaKey)
+		shouldAdvance := true
+		if ok && prev != "" {
+			if prevNorm, e1 := store.NormalizeTimestamp(prev); e1 == nil {
+				if curNorm, e2 := store.NormalizeTimestamp(remote.UpdatedAt); e2 == nil {
+					if curNorm <= prevNorm {
+						shouldAdvance = false
+					}
+				}
+			}
+		}
+		if shouldAdvance {
+			_ = m.cs.SetSyncMeta(ctx, metaKey, remote.UpdatedAt)
+		}
 	}
 
 	if remote != nil && len(remote.VaultBytes) > 0 {
@@ -114,7 +152,7 @@ func (m *Manager) pullState(ctx context.Context) (*SyncSummary, *RemoteState, er
 // Push pulls and LWW-merges any existing remote state first to prevent clobbering concurrent remote edits,
 // then pushes the merged cortex.db snapshot and vault.enc ciphertext using optimistic locking when supported.
 func (m *Manager) Push(ctx context.Context) (*SyncSummary, error) {
-	const maxAttempts = 2
+	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		_, remoteState, err := m.pullState(ctx)
 		if err != nil {
@@ -140,6 +178,15 @@ func (m *Manager) Push(ctx context.Context) (*SyncSummary, error) {
 			err = m.backend.Push(ctx, snap, vaultBytes)
 		}
 		if errors.Is(err, ErrSyncConflict) && attempt+1 < maxAttempts {
+			backoff := time.Duration(50*(1<<attempt)) * time.Millisecond
+			backoff += time.Duration(rand.IntN(50)) * time.Millisecond
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
 		if err != nil {

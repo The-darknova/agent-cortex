@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 
 	"github.com/The-darknova/agent-cortex/internal/pipeline"
 	"github.com/spf13/cobra"
@@ -30,9 +32,21 @@ func newScheduleCmd(app *App) *cobra.Command {
 			}
 			execPath, err := os.Executable()
 			if err != nil {
-				execPath = "cortex"
+				lp, lerr := exec.LookPath("cortex")
+				if lerr != nil {
+					return WrapExitError(1, fmt.Errorf("resolve cortex executable: %w", err))
+				}
+				execPath = lp
 			}
-			if err := be.Install(cmd.Context(), app.Cfg.Pipeline.Schedule, execPath, app.ConfigPath); err != nil {
+			absExec, err := filepath.Abs(execPath)
+			if err != nil {
+				return WrapExitError(1, fmt.Errorf("abs executable path: %w", err))
+			}
+			absCfg, err := filepath.Abs(app.ConfigPath)
+			if err != nil {
+				return WrapExitError(1, fmt.Errorf("abs config path: %w", err))
+			}
+			if err := be.Install(cmd.Context(), app.Cfg.Pipeline.Schedule, absExec, absCfg); err != nil {
 				return WrapExitError(1, err)
 			}
 			if app.JSONMode {

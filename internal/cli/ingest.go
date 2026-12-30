@@ -71,17 +71,38 @@ func newIngestCmd(app *App) *cobra.Command {
 				exitCodePtr = &v
 			}
 
+			const maxIngestBytes = 32 * 1024 * 1024
 			var raw []byte
 			var err error
 			if useStdin {
-				raw, err = io.ReadAll(app.Stdin)
+				raw, err = io.ReadAll(io.LimitReader(app.Stdin, maxIngestBytes+1))
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
 				}
+				if len(raw) > maxIngestBytes {
+					return NewExitError(2, "ingest stdin exceeds 32 MiB limit")
+				}
 			} else {
-				raw, err = os.ReadFile(fileFlag)
+				f, oerr := os.Open(fileFlag)
+				if oerr != nil {
+					return WrapExitError(1, fmt.Errorf("open %q: %w", fileFlag, oerr))
+				}
+				info, serr := f.Stat()
+				if serr != nil {
+					_ = f.Close()
+					return WrapExitError(1, fmt.Errorf("stat %q: %w", fileFlag, serr))
+				}
+				if !info.Mode().IsRegular() {
+					_ = f.Close()
+					return NewExitError(2, fmt.Sprintf("%q is not a regular file", fileFlag))
+				}
+				raw, err = io.ReadAll(io.LimitReader(f, maxIngestBytes+1))
+				_ = f.Close()
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read %q: %w", fileFlag, err))
+				}
+				if len(raw) > maxIngestBytes {
+					return NewExitError(2, fmt.Sprintf("%q exceeds 32 MiB limit", fileFlag))
 				}
 			}
 
@@ -127,8 +148,8 @@ func newIngestCmd(app *App) *cobra.Command {
 					ids = append(ids, c.ID)
 				}
 				return WriteJSON(app.Stdout, map[string]any{
-					"session_id": effectiveSession,
-					"harness":    harnessFlag,
+					"session_id": strings.TrimSpace(effectiveSession),
+					"harness":    strings.TrimSpace(harnessFlag),
 					"ingested":   len(chunks),
 					"chunk_ids":  ids,
 				})
@@ -140,7 +161,7 @@ func newIngestCmd(app *App) *cobra.Command {
 				firstID = chunks[0].ID
 				lastID = chunks[len(chunks)-1].ID
 			}
-			_, err = fmt.Fprintf(app.Stdout, "ingested=%d session=%s first_id=%s last_id=%s\n", len(chunks), effectiveSession, firstID, lastID)
+			_, err = fmt.Fprintf(app.Stdout, "ingested=%d session=%s first_id=%s last_id=%s\n", len(chunks), strings.TrimSpace(effectiveSession), firstID, lastID)
 			return err
 		},
 	}
@@ -197,15 +218,24 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 		}
 	}
 
-	// If --stdin is plain text or an unrecognized JSON payload,
+	// If --stdin is plain text or an unrecognized JSON payload (no line parses as a structured turn),
 	// ingest the whole stdin payload as a single chunk using the CLI flags.
-	if isStdin && !isStructuredTurnLine(lines[0], defaultRole, defaultTool, defaultExit) {
-		return []store.ChunkInput{{
-			Role:     defaultRole,
-			Content:  string(trimmed),
-			ToolName: defaultTool,
-			ExitCode: defaultExit,
-		}}, harness.ParsedMeta{}, nil
+	if isStdin {
+		hasStructured := false
+		for _, ln := range lines {
+			if isStructuredTurnLine(ln, defaultRole, defaultTool, defaultExit) {
+				hasStructured = true
+				break
+			}
+		}
+		if !hasStructured {
+			return []store.ChunkInput{{
+				Role:     defaultRole,
+				Content:  string(trimmed),
+				ToolName: defaultTool,
+				ExitCode: defaultExit,
+			}}, harness.ParsedMeta{}, nil
+		}
 	}
 
 	var firstMeta harness.ParsedMeta
@@ -222,37 +252,18 @@ func parseIngestInputs(raw []byte, isStdin bool, defaultRole, defaultTool string
 			continue
 		}
 
-		var obj ingestJSONLine
+		var obj map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
-			if isStdin && i == 0 {
-				return []store.ChunkInput{{
-					Role:     defaultRole,
-					Content:  string(trimmed),
-					ToolName: defaultTool,
-					ExitCode: defaultExit,
-				}}, firstMeta, nil
-			}
 			return nil, firstMeta, fmt.Errorf("invalid JSONL at line %d: %w", i+1, err)
 		}
 
 		// A JSON object line lacking a recognized payload field is treated as raw plain-text content.
-		if obj.Content == nil {
-			if isStdin && i == 0 {
-				return []store.ChunkInput{{
-					Role:     defaultRole,
-					Content:  string(trimmed),
-					ToolName: defaultTool,
-					ExitCode: defaultExit,
-				}}, firstMeta, nil
-			}
-			inputs = append(inputs, store.ChunkInput{
-				Role:     defaultRole,
-				Content:  line,
-				ToolName: defaultTool,
-				ExitCode: defaultExit,
-			})
-			continue
-		}
+		inputs = append(inputs, store.ChunkInput{
+			Role:     defaultRole,
+			Content:  line,
+			ToolName: defaultTool,
+			ExitCode: defaultExit,
+		})
 	}
 	return inputs, firstMeta, nil
 }

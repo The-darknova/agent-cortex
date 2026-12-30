@@ -133,6 +133,12 @@ func (b *SystemdBackend) Install(ctx context.Context, schedule, execPath, config
 	}
 
 	envFile := filepath.Join(filepath.Dir(configPath), "env")
+	for label, p := range map[string]string{"execPath": execPath, "configPath": configPath, "envFile": envFile} {
+		if strings.ContainsAny(p, "\r\n\x00") {
+			return fmt.Errorf("invalid %s: contains control character", label)
+		}
+	}
+	escapedEnvFile := escapeSystemdPath(envFile)
 	serviceBody := fmt.Sprintf(`[Unit]
 Description=agent-cortex consolidation digest
 
@@ -140,8 +146,8 @@ Description=agent-cortex consolidation digest
 Type=oneshot
 # Optional environment file for CORTEX_LLM_KEY, CORTEX_S3_*, CORTEX_TURSO_TOKEN, or CORTEX_PASSPHRASE.
 EnvironmentFile=-%s
-ExecStart=%q --config %q digest --now
-`, envFile, execPath, configPath)
+ExecStart=%s --config %s digest --now
+`, escapedEnvFile, escapeSystemdExecArg(execPath), escapeSystemdExecArg(configPath))
 
 	timerBody := fmt.Sprintf(`[Unit]
 Description=Periodic agent-cortex consolidation digest
@@ -175,11 +181,11 @@ WantedBy=timers.target
 		}
 	}
 
-	if err := os.WriteFile(servicePath, []byte(serviceBody), 0o600); err != nil {
+	if err := writeFileAtomicMode(servicePath, []byte(serviceBody), 0o600); err != nil {
 		rollback()
 		return err
 	}
-	if err := os.WriteFile(timerPath, []byte(timerBody), 0o600); err != nil {
+	if err := writeFileAtomicMode(timerPath, []byte(timerBody), 0o600); err != nil {
 		rollback()
 		return err
 	}
@@ -218,13 +224,13 @@ func (b *SystemdBackend) Status(ctx context.Context) (*ScheduleStatus, error) {
 		return nil, err
 	}
 
-	sched := ""
+	var scheds []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		if strings.HasPrefix(line, "OnCalendar=") {
-			sched = strings.TrimPrefix(line, "OnCalendar=")
-			break
+			scheds = append(scheds, strings.TrimPrefix(line, "OnCalendar="))
 		}
 	}
+	sched := strings.Join(scheds, "; ")
 	out, _, actErr := b.Runner.Run(ctx, "", "systemctl", "--user", "is-active", "cortex-digest.timer")
 	active := actErr == nil && strings.TrimSpace(out) == "active"
 	return &ScheduleStatus{
@@ -243,8 +249,17 @@ type CronBackend struct {
 func (b *CronBackend) Name() string { return "cron" }
 
 func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPath string) error {
+	if strings.ContainsAny(schedule, "\r\n\x00") {
+		return fmt.Errorf("invalid schedule: contains control character")
+	}
+	schedule = strings.Join(strings.Fields(schedule), " ")
 	if err := config.ValidateCron(schedule); err != nil {
 		return fmt.Errorf("invalid schedule %q: %w", schedule, err)
+	}
+	for label, p := range map[string]string{"execPath": execPath, "configPath": configPath} {
+		if strings.ContainsAny(p, "\r\n\x00") {
+			return fmt.Errorf("invalid %s: contains control character", label)
+		}
 	}
 	existing, stderr, err := b.Runner.Run(ctx, "", "crontab", "-l")
 	if err != nil && !isEmptyCrontabErr(stderr, err) {
@@ -253,14 +268,16 @@ func (b *CronBackend) Install(ctx context.Context, schedule, execPath, configPat
 
 	var kept []string
 	for _, line := range strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n") {
-		if strings.Contains(line, cronTag) {
+		if isCortexCronLine(line) {
 			continue
 		}
-		if strings.TrimSpace(line) != "" {
-			kept = append(kept, line)
-		}
+		kept = append(kept, line)
 	}
-	entry := fmt.Sprintf("%s %q --config %q digest --now %s", schedule, execPath, configPath, cronTag)
+	for len(kept) > 0 && kept[len(kept)-1] == "" {
+		kept = kept[:len(kept)-1]
+	}
+	entry := fmt.Sprintf("%s %s --config %s digest --now %s",
+		schedule, cronShellQuote(execPath), cronShellQuote(configPath), cronTag)
 	kept = append(kept, entry)
 
 	newTab := strings.Join(kept, "\n") + "\n"
@@ -279,22 +296,63 @@ func (b *CronBackend) Uninstall(ctx context.Context) error {
 		return formatCmdErr("crontab -l", err, stderr)
 	}
 	var kept []string
+	hasContent := false
 	for _, line := range strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n") {
-		if strings.Contains(line, cronTag) {
+		if isCortexCronLine(line) {
 			continue
 		}
 		if strings.TrimSpace(line) != "" {
-			kept = append(kept, line)
+			hasContent = true
 		}
+		kept = append(kept, line)
 	}
-	newTab := ""
-	if len(kept) > 0 {
-		newTab = strings.Join(kept, "\n") + "\n"
+	for len(kept) > 0 && kept[len(kept)-1] == "" {
+		kept = kept[:len(kept)-1]
 	}
+	if !hasContent {
+		if _, stderr, err := b.Runner.Run(ctx, "", "crontab", "-r"); err != nil && !isEmptyCrontabErr(stderr, err) {
+			// Fallback to installing empty crontab for test runners that don't handle -r.
+			if _, _, err2 := b.Runner.Run(ctx, "", "crontab", "-"); err2 != nil {
+				return formatCmdErr("remove crontab", err, stderr)
+			}
+		}
+		return nil
+	}
+	newTab := strings.Join(kept, "\n") + "\n"
 	if _, stderr, err := b.Runner.Run(ctx, newTab, "crontab", "-"); err != nil {
 		return formatCmdErr("update crontab", err, stderr)
 	}
 	return nil
+}
+
+func isCortexCronLine(line string) bool {
+	return strings.HasSuffix(strings.TrimSpace(line), cronTag)
+}
+
+func cronShellQuote(s string) string {
+	escaped := strings.ReplaceAll(s, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `'`, `'\''`)
+	return "'" + escaped + "'"
+}
+
+func escapeSystemdExecArg(s string) string {
+	r := strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		`%`, `%%`,
+		`$`, `$$`,
+	)
+	return `"` + r.Replace(s) + `"`
+}
+
+func escapeSystemdPath(s string) string {
+	esc := strings.ReplaceAll(s, `%`, `%%`)
+	if strings.ContainsAny(esc, " \t\"") {
+		esc = strings.ReplaceAll(esc, `\`, `\\`)
+		esc = strings.ReplaceAll(esc, `"`, `\"`)
+		return `"` + esc + `"`
+	}
+	return esc
 }
 
 func (b *CronBackend) Status(ctx context.Context) (*ScheduleStatus, error) {

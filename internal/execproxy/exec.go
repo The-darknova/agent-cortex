@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/The-darknova/agent-cortex/internal/vault"
@@ -38,6 +39,55 @@ var (
 		"CORTEX_S3_ACCESS_KEY": {},
 		"CORTEX_S3_SECRET_KEY": {},
 		"CORTEX_TURSO_TOKEN":   {},
+	}
+
+	// Dynamic-linker and runtime-hook env vars that could inject code into allowlisted binaries.
+	defaultDeniedRuntimeEnvVars = map[string]struct{}{
+		"LD_PRELOAD":                  {},
+		"LD_LIBRARY_PATH":             {},
+		"LD_AUDIT":                    {},
+		"LD_DEBUG":                    {},
+		"LD_DEBUG_OUTPUT":             {},
+		"LD_DYNAMIC_WEAK":             {},
+		"LD_ORIGIN_PATH":              {},
+		"LD_PROFILE":                  {},
+		"LD_SHOW_AUXV":                {},
+		"LD_USE_LOAD_BIAS":            {},
+		"DYLD_INSERT_LIBRARIES":       {},
+		"DYLD_LIBRARY_PATH":           {},
+		"DYLD_FRAMEWORK_PATH":         {},
+		"DYLD_FALLBACK_LIBRARY_PATH":  {},
+		"DYLD_FALLBACK_FRAMEWORK_PATH": {},
+		"BASH_ENV":                    {},
+		"ENV":                         {},
+		"CDPATH":                      {},
+		"GLOBIGNORE":                  {},
+		"PROMPT_COMMAND":              {},
+		"PS4":                         {},
+		"PYTHONSTARTUP":               {},
+		"PYTHONPATH":                  {},
+		"PYTHONHOME":                  {},
+		"NODE_OPTIONS":                {},
+		"NODE_PATH":                   {},
+		"PERL5OPT":                    {},
+		"PERL5LIB":                    {},
+		"RUBYOPT":                     {},
+		"RUBYLIB":                     {},
+		"GCONV_PATH":                  {},
+		"GETCONF_DIR":                 {},
+		"HOSTALIASES":                 {},
+		"LOCALDOMAIN":                 {},
+		"RES_OPTIONS":                 {},
+		"SSLKEYLOGFILE":               {},
+	}
+
+	// Known multi-call binaries where symlink basenames select distinct applets.
+	multiCallBinaries = map[string]struct{}{
+		"busybox":       {},
+		"toybox":        {},
+		"coreutils":     {},
+		"kmod":          {},
+		"dropbearmulti": {},
 	}
 )
 
@@ -211,8 +261,11 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		explicitEnv[b.name] = resolved
 	}
 
-	stripped := make(map[string]struct{}, len(defaultStrippedEnvVars)+len(opts.CredentialEnvVars))
+	stripped := make(map[string]struct{}, len(defaultStrippedEnvVars)+len(defaultDeniedRuntimeEnvVars)+len(opts.CredentialEnvVars))
 	for k := range defaultStrippedEnvVars {
+		stripped[k] = struct{}{}
+	}
+	for k := range defaultDeniedRuntimeEnvVars {
 		stripped[k] = struct{}{}
 	}
 	for _, k := range opts.CredentialEnvVars {
@@ -251,13 +304,46 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		childEnv = append(childEnv, k+"="+childEnvMap[k])
 	}
 
-	scrubOut := NewScrubWriter(opts.Stdout, scrubSecrets, opts.ScrubEncodings)
-	scrubErr := NewScrubWriter(opts.Stderr, scrubSecrets, opts.ScrubEncodings)
+	// Re-resolve and re-verify binary after OpenVault() to close interactive TTY wait TOCTOU.
+	if len(referencedKeys) > 0 {
+		reResolved, reUsedPath, rerr := ResolveBinary(opts.Cmd[0])
+		if rerr != nil {
+			return 1, &ExecError{Code: 1, Err: fmt.Errorf("re-resolve command %q: %w", opts.Cmd[0], rerr)}
+		}
+		if reResolved != resolvedCmd || reUsedPath != usedPathSearch {
+			return 3, &ExecError{Code: 3, Err: fmt.Errorf("command %q changed during vault unlock", opts.Cmd[0])}
+		}
+		for _, k := range referencedKeys {
+			entry := secretValues[k]
+			if err := CheckAllowedBins(opts.Cmd[0], reResolved, reUsedPath, entry.AllowedBins); err != nil {
+				return 3, &ExecError{Code: 3, Err: fmt.Errorf("secret %q: %w", k, err)}
+			}
+		}
+	}
+
+	outDst := opts.Stdout
+	if outDst == nil {
+		outDst = io.Discard
+	}
+	errDst := opts.Stderr
+	if errDst == nil {
+		errDst = io.Discard
+	}
+	scrubOut := NewScrubWriter(outDst, scrubSecrets, opts.ScrubEncodings)
+	scrubErr := NewScrubWriter(errDst, scrubSecrets, opts.ScrubEncodings)
+	defer scrubOut.Clear()
+	defer scrubErr.Clear()
 
 	cmd := exec.CommandContext(ctx, resolvedCmd, opts.Cmd[1:]...)
+	// Preserve applet argv[0] for multi-call binaries (e.g. busybox/toybox).
+	if isMultiCallBinary(resolvedCmd) {
+		cmd.Args[0] = opts.Cmd[0]
+	}
 	cmd.Env = childEnv
 	cmd.Stdout = scrubOut
 	cmd.Stderr = scrubErr
+	cmd.WaitDelay = 3 * time.Second
+	setupChildProcessGroup(cmd)
 
 	if opts.StdinSecret != "" {
 		cmd.Stdin = strings.NewReader(secretValues[opts.StdinSecret].Value)
@@ -265,77 +351,105 @@ func Run(ctx context.Context, opts Options) (int, error) {
 		cmd.Stdin = opts.Stdin
 	}
 
+	emitAudit := func(exitCode int) {
+		if path := strings.TrimSpace(opts.AuditLogPath); path != "" {
+			keysCopy := make([]string, len(referencedKeys))
+			copy(keysCopy, referencedKeys)
+			sort.Strings(keysCopy)
+			targetName := ""
+			if targetDetail != nil {
+				targetName = targetDetail.Entity.CanonicalName
+			}
+			rec := ExecAuditRecord{
+				Timestamp: store.NowUTC(),
+				Keys:      keysCopy,
+				Target:    targetName,
+				Binary:    resolvedCmd,
+				ExitCode:  exitCode,
+				Redacted:  scrubOut.Redacted() || scrubErr.Redacted(),
+			}
+			if aerr := appendExecAudit(path, rec); aerr != nil && opts.Stderr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "warning: failed to write exec audit log: %v\n", aerr)
+			}
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
 		_ = scrubOut.Flush()
 		_ = scrubErr.Flush()
+		emitAudit(1)
 		return 1, &ExecError{Code: 1, Err: fmt.Errorf("start command %q: %w", opts.Cmd[0], err)}
 	}
 
 	waitErr := cmd.Wait()
 	flushOutErr := scrubOut.Flush()
 	flushErrErr := scrubErr.Flush()
-	if flushOutErr != nil {
-		return 1, &ExecError{Code: 1, Err: flushOutErr}
-	}
-	if flushErrErr != nil {
-		return 1, &ExecError{Code: 1, Err: flushErrErr}
-	}
 	exitCode := 0
 	var execRetErr error
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
+			if sigCode, ok := exitedSignalCode(exitErr); ok {
+				exitCode = sigCode
+			} else {
+				exitCode = exitErr.ExitCode()
+			}
 		} else {
 			exitCode = 1
 			execRetErr = &ExecError{Code: 1, Err: waitErr}
 		}
 	}
-
-	if path := strings.TrimSpace(opts.AuditLogPath); path != "" {
-		keysCopy := make([]string, len(referencedKeys))
-		copy(keysCopy, referencedKeys)
-		sort.Strings(keysCopy)
-		targetName := ""
-		if targetDetail != nil {
-			targetName = targetDetail.Entity.CanonicalName
-		}
-		rec := ExecAuditRecord{
-			Timestamp: store.NowUTC(),
-			Keys:      keysCopy,
-			Target:    targetName,
-			Binary:    resolvedCmd,
-			ExitCode:  exitCode,
-			Redacted:  scrubOut.Redacted() || scrubErr.Redacted(),
-		}
-		if aerr := appendExecAudit(path, rec); aerr != nil && opts.Stderr != nil {
-			_, _ = fmt.Fprintf(opts.Stderr, "warning: failed to write exec audit log: %v\n", aerr)
-		}
+	if flushOutErr != nil {
+		emitAudit(1)
+		return 1, &ExecError{Code: 1, Err: flushOutErr}
 	}
-
+	if flushErrErr != nil {
+		emitAudit(1)
+		return 1, &ExecError{Code: 1, Err: flushErrErr}
+	}
+	emitAudit(exitCode)
 	return exitCode, execRetErr
 }
 
 func appendExecAudit(path string, rec ExecAuditRecord) error {
 	dir := filepath.Dir(path)
+	dirExisted := false
+	if _, err := os.Stat(dir); err == nil {
+		dirExisted = true
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if !dirExisted {
+		_ = os.Chmod(dir, 0o700)
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
 	line = append(line, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := vault.OpenNoFollowAppend(path, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("audit log %q is not a regular file", path)
+	}
 	if err := f.Chmod(0o600); err != nil {
 		return err
 	}
 	_, err = f.Write(line)
 	return err
+}
+
+func isMultiCallBinary(resolvedCmd string) bool {
+	_, ok := multiCallBinaries[strings.ToLower(filepath.Base(resolvedCmd))]
+	return ok
 }
 
 // ResolveBinary resolves cmd into a canonical symlink-resolved absolute path,
@@ -403,7 +517,7 @@ func ResolveAllowedBin(bin string) (canonical string, fromTrustedDir bool, err e
 		if err != nil {
 			return "", false, err
 		}
-		return eval, true, nil
+		return eval, isInTrustedDirs(eval), nil
 	}
 
 	lp, err := exec.LookPath(bin)
@@ -442,14 +556,18 @@ func CheckAllowedBins(rawCmd, resolvedCmd string, usedPathSearch bool, allowedBi
 	if len(allowedBins) == 0 {
 		return nil
 	}
+	multiCall := isMultiCallBinary(resolvedCmd)
+	rawBase := filepath.Base(rawCmd)
 	for _, allowed := range allowedBins {
 		if strings.ContainsRune(allowed, filepath.Separator) {
-			abs, err := filepath.Abs(allowed)
-			if err != nil {
+			if !filepath.IsAbs(allowed) {
 				continue
 			}
-			eval, err := filepath.EvalSymlinks(abs)
+			eval, err := filepath.EvalSymlinks(allowed)
 			if err == nil && eval == resolvedCmd {
+				if multiCall && filepath.Base(allowed) != rawBase {
+					continue
+				}
 				return nil
 			}
 			continue
@@ -465,7 +583,10 @@ func CheckAllowedBins(rawCmd, resolvedCmd string, usedPathSearch bool, allowedBi
 			continue
 		}
 		eval, err := filepath.EvalSymlinks(tp)
-		if err == nil && eval == resolvedCmd {
+		if err == nil && eval == resolvedCmd && isInTrustedDirs(eval) {
+			if multiCall && allowed != rawBase {
+				continue
+			}
 			return nil
 		}
 	}
@@ -473,13 +594,19 @@ func CheckAllowedBins(rawCmd, resolvedCmd string, usedPathSearch bool, allowedBi
 }
 
 func parseEnvBindings(raw []string) ([]envBinding, []string, error) {
-	bindings := make([]envBinding, 0, len(raw))
-	var keys []string
+	byName := make(map[string]envBinding, len(raw))
+	var order []string
 	for _, item := range raw {
 		name, val, ok := strings.Cut(item, "=")
 		name = strings.TrimSpace(name)
 		if !ok || name == "" {
-			return nil, nil, fmt.Errorf("invalid --env %q: expected VAR=VALUE", item)
+			return nil, nil, errors.New("invalid --env binding: expected VAR=VALUE")
+		}
+		if strings.ContainsAny(name, "\x00 \t\r\n") {
+			return nil, nil, fmt.Errorf("invalid --env variable name %q", name)
+		}
+		if _, denied := defaultDeniedRuntimeEnvVars[name]; denied {
+			return nil, nil, fmt.Errorf("refusing dangerous runtime env var %q in --env", name)
 		}
 		var bKeys []string
 		matches := secretPlaceholderRe.FindAllStringSubmatch(val, -1)
@@ -491,9 +618,20 @@ func parseEnvBindings(raw []string) ([]envBinding, []string, error) {
 				return nil, nil, fmt.Errorf("invalid secret placeholder in --env %q: %w", name, err)
 			}
 			bKeys = append(bKeys, m[1])
-			keys = appendUnique(keys, m[1])
 		}
-		bindings = append(bindings, envBinding{name: name, val: val, keys: bKeys})
+		if _, exists := byName[name]; !exists {
+			order = append(order, name)
+		}
+		byName[name] = envBinding{name: name, val: val, keys: bKeys}
+	}
+	bindings := make([]envBinding, 0, len(order))
+	var keys []string
+	for _, name := range order {
+		b := byName[name]
+		bindings = append(bindings, b)
+		for _, k := range b.keys {
+			keys = appendUnique(keys, k)
+		}
 	}
 	return bindings, keys, nil
 }

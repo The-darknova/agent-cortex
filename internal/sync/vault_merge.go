@@ -1,11 +1,13 @@
 package sync
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -26,12 +28,21 @@ func MergeVaultFiles(vaultPath string, remoteCiphertext []byte, passFn Passphras
 	if len(remoteCiphertext) == 0 {
 		return false, nil
 	}
+	if !bytes.HasPrefix(remoteCiphertext, []byte(vault.MagicHeader)) {
+		return false, errors.New("refusing remote vault.enc without CRTXV1 header")
+	}
+
+	if mkErr := os.MkdirAll(filepath.Dir(vaultPath), 0o700); mkErr != nil {
+		return false, mkErr
+	}
+	unlock, lockErr := vault.TryFileLock(vaultPath + ".lock")
+	if lockErr != nil {
+		return false, fmt.Errorf("lock vault merge: %w", lockErr)
+	}
+	defer unlock()
 
 	localCiphertext, err := os.ReadFile(vaultPath)
 	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(filepath.Dir(vaultPath), 0o700); mkErr != nil {
-			return false, mkErr
-		}
 		if werr := vault.WriteFileAtomic(vaultPath, remoteCiphertext, 0o600); werr != nil {
 			return false, werr
 		}
@@ -56,22 +67,44 @@ func MergeVaultFiles(vaultPath string, remoteCiphertext []byte, passFn Passphras
 
 	localPT, err := vault.EnvelopeDecrypt(localCiphertext, pw)
 	if err != nil {
+		if errors.Is(err, vault.ErrDecryptFailed) {
+			return false, fmt.Errorf("%w: decrypt local vault: %w", vault.ErrAuthDenied, err)
+		}
 		return false, fmt.Errorf("decrypt local vault: %w", err)
 	}
 	defer clear(localPT)
 
 	remotePT, err := vault.EnvelopeDecrypt(remoteCiphertext, pw)
 	if err != nil {
+		if errors.Is(err, vault.ErrDecryptFailed) {
+			return false, fmt.Errorf("%w: decrypt remote vault: %w", vault.ErrAuthDenied, err)
+		}
 		return false, fmt.Errorf("decrypt remote vault: %w", err)
 	}
 	defer clear(remotePT)
 
 	var localPayload, remotePayload vault.VaultPayload
-	if err := json.Unmarshal(localPT, &localPayload); err != nil {
+	decL := json.NewDecoder(bytes.NewReader(localPT))
+	decL.DisallowUnknownFields()
+	if err := decL.Decode(&localPayload); err != nil {
 		return false, fmt.Errorf("decode local vault: %w", err)
 	}
-	if err := json.Unmarshal(remotePT, &remotePayload); err != nil {
+	if err := decL.Decode(&struct{}{}); err != io.EOF {
+		return false, errors.New("decode local vault: unexpected trailing data")
+	}
+	if localPayload.Version > 1 {
+		return false, fmt.Errorf("unsupported local vault version %d (upgrade cortex)", localPayload.Version)
+	}
+	decR := json.NewDecoder(bytes.NewReader(remotePT))
+	decR.DisallowUnknownFields()
+	if err := decR.Decode(&remotePayload); err != nil {
 		return false, fmt.Errorf("decode remote vault: %w", err)
+	}
+	if err := decR.Decode(&struct{}{}); err != io.EOF {
+		return false, errors.New("decode remote vault: unexpected trailing data")
+	}
+	if remotePayload.Version > 1 {
+		return false, fmt.Errorf("unsupported remote vault version %d (upgrade cortex)", remotePayload.Version)
 	}
 
 	merged := MergeVaultPayloads(&localPayload, &remotePayload)

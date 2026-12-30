@@ -54,9 +54,12 @@ type WatchSummary struct {
 }
 
 type fileCursor struct {
-	Offset    int64  `json:"offset"`
-	SessionID string `json:"session_id"`
-	UpdatedAt string `json:"updated_at"`
+	Offset     int64  `json:"offset"`
+	SessionID  string `json:"session_id"`
+	Dev        uint64 `json:"dev,omitempty"`
+	Ino        uint64 `json:"ino,omitempty"`
+	PrefixHash string `json:"prefix_hash,omitempty"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 type watcherState struct {
@@ -181,7 +184,13 @@ func Watch(ctx context.Context, ss *store.StagingStore, opts WatchOptions) (*Wat
 			return summary, nil
 		case <-ticker.C:
 			if err := runCycle(); err != nil {
-				summary.Errors = append(summary.Errors, err.Error())
+				const maxWatchErrors = 200
+				if len(summary.Errors) >= maxWatchErrors {
+					copy(summary.Errors, summary.Errors[1:])
+					summary.Errors[maxWatchErrors-1] = err.Error()
+				} else {
+					summary.Errors = append(summary.Errors, err.Error())
+				}
 			}
 		}
 	}
@@ -313,22 +322,13 @@ func deriveWatchSessionID(canonPath string) string {
 }
 
 func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcherState, canonPath, harnessName, workspace, defaultRole string, consumeTrailing bool) (ingested int, changed bool, err error) {
-	info, err := os.Stat(canonPath)
-	if err != nil {
-		return 0, false, fmt.Errorf("stat %q: %w", canonPath, err)
-	}
-
 	cur, ok := state.Files[canonPath]
 	if !ok || cur.SessionID == "" {
 		cur.SessionID = deriveWatchSessionID(canonPath)
 	}
-	if info.Size() < cur.Offset {
-		// File truncated or rotated: reset cursor to start from byte 0.
+	if cur.Offset < 0 {
 		cur.Offset = 0
 		changed = true
-	}
-	if info.Size() == cur.Offset {
-		return 0, changed, nil
 	}
 
 	f, err := os.Open(canonPath)
@@ -337,25 +337,80 @@ func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcher
 	}
 	defer func() { _ = f.Close() }()
 
+	fInfo, err := f.Stat()
+	if err != nil {
+		return 0, changed, fmt.Errorf("stat %q: %w", canonPath, err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return 0, changed, nil
+	}
+
+	dev, ino, hasDevIno := fileDevIno(fInfo)
+	var prefixHash string
+	if fInfo.Size() > 0 {
+		pLen := int64(512)
+		if fInfo.Size() < pLen {
+			pLen = fInfo.Size()
+		}
+		pBuf := make([]byte, pLen)
+		n, _ := io.ReadFull(f, pBuf)
+		if n > 0 {
+			sum := sha256.Sum256(pBuf[:n])
+			prefixHash = hex.EncodeToString(sum[:])
+		}
+	}
+
+	rotated := false
+	if hasDevIno && cur.Ino != 0 && (cur.Dev != dev || cur.Ino != ino) {
+		rotated = true
+	}
+	if cur.Offset >= 512 && cur.PrefixHash != "" && prefixHash != "" && cur.PrefixHash != prefixHash {
+		rotated = true
+	}
+	if rotated || fInfo.Size() < cur.Offset {
+		cur.Offset = 0
+		cur.Dev = dev
+		cur.Ino = ino
+		cur.PrefixHash = prefixHash
+		cur.UpdatedAt = store.NowUTC()
+		state.Files[canonPath] = cur
+		changed = true
+	} else {
+		if hasDevIno {
+			cur.Dev = dev
+			cur.Ino = ino
+		}
+		if prefixHash != "" {
+			cur.PrefixHash = prefixHash
+		}
+	}
+	if fInfo.Size() == cur.Offset {
+		state.Files[canonPath] = cur
+		return 0, changed, nil
+	}
+
 	if _, err := f.Seek(cur.Offset, io.SeekStart); err != nil {
 		return 0, changed, fmt.Errorf("seek %q: %w", canonPath, err)
 	}
-	raw, err := io.ReadAll(f)
+	const maxWatchReadBytes = 2 * 1024 * 1024
+	raw, err := io.ReadAll(io.LimitReader(f, maxWatchReadBytes))
 	if err != nil {
 		return 0, changed, fmt.Errorf("read %q: %w", canonPath, err)
 	}
 	if len(raw) == 0 {
+		state.Files[canonPath] = cur
 		return 0, changed, nil
 	}
 
 	var consumable []byte
 	var advance int64
-	if consumeTrailing {
+	if consumeTrailing && len(raw) < maxWatchReadBytes {
 		consumable = raw
 		advance = int64(len(raw))
 	} else {
 		idx := bytes.LastIndexByte(raw, '\n')
 		if idx < 0 {
+			state.Files[canonPath] = cur
 			return 0, changed, nil
 		}
 		consumable = raw[:idx+1]
@@ -373,7 +428,7 @@ func ingestFileDelta(ctx context.Context, ss *store.StagingStore, state *watcher
 		ws = meta.Workspace
 	}
 	if len(inputs) > 0 {
-		chunks, err := ss.IngestChunks(ctx, sessionID, harnessName, ws, inputs)
+		chunks, err := ss.IngestChunksWithOptions(ctx, sessionID, harnessName, ws, inputs, true)
 		if err != nil {
 			return 0, changed, fmt.Errorf("ingest %q: %w", canonPath, err)
 		}
@@ -443,13 +498,30 @@ func saveWatcherState(path string, st *watcherState) error {
 	if err != nil {
 		return fmt.Errorf("encode watcher state: %w", err)
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".watcher-state-*")
+	if err != nil {
+		return fmt.Errorf("create temp watcher state in %q: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod watcher state %q: %w", tmpPath, err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		cleanup()
 		return fmt.Errorf("write watcher state %q: %w", tmpPath, err)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync watcher state %q: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod watcher state %q: %w", tmpPath, err)
+		return fmt.Errorf("close watcher state %q: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)

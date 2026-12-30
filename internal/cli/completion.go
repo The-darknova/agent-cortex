@@ -21,6 +21,9 @@ Examples:
   Zsh:  cortex completion zsh > "${fpath[1]}/_cortex"
   Fish: cortex completion fish | source`,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("compact") && cmd.Flags().Changed("json") {
+				return NewExitError(2, "--compact and --json are mutually exclusive")
+			}
 			return nil
 		},
 		Args: cobra.ArbitraryArgs,

@@ -24,8 +24,12 @@ func (SystemClipboard) ReadAndClear() (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("wl-paste: %w", err)
 			}
-			if _, cerr := exec.LookPath("wl-copy"); cerr == nil {
-				_ = exec.Command("wl-copy", "--clear").Run()
+			defer clear(out)
+			if _, cerr := exec.LookPath("wl-copy"); cerr != nil {
+				return "", errors.New("wl-copy not found: refusing to read secret without clearing clipboard")
+			}
+			if cerr := exec.Command("wl-copy", "--clear").Run(); cerr != nil {
+				return "", fmt.Errorf("wl-copy --clear failed: %w", cerr)
 			}
 			return strings.TrimRight(string(out), "\r\n"), nil
 		}
@@ -37,9 +41,12 @@ func (SystemClipboard) ReadAndClear() (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("xclip: %w", err)
 			}
+			defer clear(out)
 			clearCmd := exec.Command("xclip", "-i", "-selection", "clipboard")
 			clearCmd.Stdin = bytes.NewReader(nil)
-			_ = clearCmd.Run()
+			if cerr := clearCmd.Run(); cerr != nil {
+				return "", fmt.Errorf("xclip clear failed: %w", cerr)
+			}
 			return strings.TrimRight(string(out), "\r\n"), nil
 		}
 		if _, err := exec.LookPath("xsel"); err == nil {
@@ -47,7 +54,10 @@ func (SystemClipboard) ReadAndClear() (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("xsel: %w", err)
 			}
-			_ = exec.Command("xsel", "--clipboard", "--clear").Run()
+			defer clear(out)
+			if cerr := exec.Command("xsel", "--clipboard", "--clear").Run(); cerr != nil {
+				return "", fmt.Errorf("xsel --clear failed: %w", cerr)
+			}
 			return strings.TrimRight(string(out), "\r\n"), nil
 		}
 	}

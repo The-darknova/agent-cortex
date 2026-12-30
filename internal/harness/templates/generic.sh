@@ -26,9 +26,11 @@ if [ "$#" -eq 0 ]; then
   exit 0
 fi
 
+TMP_OUT=""
+TMP_ERR=""
+trap 'rm -f "$TMP_OUT" "$TMP_ERR"' EXIT INT TERM HUP
 TMP_OUT="$(mktemp)"
 TMP_ERR="$(mktemp)"
-trap 'rm -f "$TMP_OUT" "$TMP_ERR"' EXIT
 
 # Preserve separate stdout and stderr streams synchronously (no async FIFO race).
 set +e

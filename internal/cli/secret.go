@@ -80,9 +80,14 @@ func newSecretCmd(app *App) *cobra.Command {
 			var secretVal string
 			switch {
 			case setStdin:
-				raw, err := io.ReadAll(app.Stdin)
+				const maxSecretBytes = 16 * 1024 * 1024
+				raw, err := io.ReadAll(io.LimitReader(app.Stdin, maxSecretBytes+1))
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
+				}
+				if len(raw) > maxSecretBytes {
+					clear(raw)
+					return NewExitError(2, "secret value exceeds 16 MiB limit")
 				}
 				if setRaw {
 					secretVal = string(raw)
@@ -111,6 +116,16 @@ func newSecretCmd(app *App) *cobra.Command {
 				_, _ = fmt.Fprintf(app.Stderr, "warning: secret %q is shorter than 6 characters and may cause over-redaction in cortex exec output\n", key)
 			}
 
+			hasBins := cmd.Flags().Changed("allow-bin") || setClearBins
+			var binsVal []string
+			if cmd.Flags().Changed("allow-bin") {
+				var rerr error
+				binsVal, rerr = resolveAllowBinFlags(app, setAllowBins)
+				if rerr != nil {
+					return WrapExitError(2, rerr)
+				}
+			}
+
 			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
 			if err != nil {
 				return WrapExitError(1, err)
@@ -122,21 +137,12 @@ func newSecretCmd(app *App) *cobra.Command {
 				AllowInteractive: true,
 				Keyring:          app.keyring(),
 				TTY:              app.tty(),
+				WarnWriter:       app.Stderr,
 			})
 			if err != nil {
 				return mapVaultOpenErr(err)
 			}
 			defer v.Close()
-
-			hasBins := cmd.Flags().Changed("allow-bin") || setClearBins
-			var binsVal []string
-			if cmd.Flags().Changed("allow-bin") {
-				var rerr error
-				binsVal, rerr = resolveAllowBinFlags(app, setAllowBins)
-				if rerr != nil {
-					return WrapExitError(2, rerr)
-				}
-			}
 
 			if err := v.Set(
 				key,
@@ -182,9 +188,28 @@ func newSecretCmd(app *App) *cobra.Command {
 		Short: "Import secrets from a .env file into vault.enc",
 		Args:  UsageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			raw, err := os.ReadFile(args[0])
+			const maxImportBytes = 16 * 1024 * 1024
+			f, err := vault.OpenNoFollowRead(args[0])
+			if err != nil {
+				return WrapExitError(1, fmt.Errorf("open %q: %w", args[0], err))
+			}
+			info, statErr := f.Stat()
+			if statErr != nil {
+				_ = f.Close()
+				return WrapExitError(1, fmt.Errorf("stat %q: %w", args[0], statErr))
+			}
+			if !info.Mode().IsRegular() {
+				_ = f.Close()
+				return NewExitError(2, fmt.Sprintf("%q is not a regular file", args[0]))
+			}
+			raw, err := io.ReadAll(io.LimitReader(f, maxImportBytes+1))
+			_ = f.Close()
 			if err != nil {
 				return WrapExitError(1, fmt.Errorf("read %q: %w", args[0], err))
+			}
+			if len(raw) > maxImportBytes {
+				clear(raw)
+				return NewExitError(2, fmt.Sprintf("%q exceeds 16 MiB limit", args[0]))
 			}
 			defer clear(raw)
 
@@ -195,23 +220,6 @@ func newSecretCmd(app *App) *cobra.Command {
 			if len(pairs) == 0 {
 				return NewExitError(2, "no entries found in env file")
 			}
-
-			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
-			if err != nil {
-				return WrapExitError(1, err)
-			}
-			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
-			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
-				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
-				CreateIfMissing:  true,
-				AllowInteractive: true,
-				Keyring:          app.keyring(),
-				TTY:              app.tty(),
-			})
-			if err != nil {
-				return mapVaultOpenErr(err)
-			}
-			defer v.Close()
 
 			var resolvedBins []string
 			if cmd.Flags().Changed("allow-bin") {
@@ -226,6 +234,30 @@ func newSecretCmd(app *App) *cobra.Command {
 					return WrapExitError(2, rerr)
 				}
 			}
+
+			for _, p := range pairs {
+				if len(p.Value) < 6 && !app.JSONMode {
+					_, _ = fmt.Fprintf(app.Stderr, "warning: secret %q is shorter than 6 characters and may cause over-redaction in cortex exec output\n", p.Key)
+				}
+			}
+
+			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
+			if err != nil {
+				return WrapExitError(1, err)
+			}
+			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
+			v, err := vault.Open(vaultPath, deviceID, vault.PassphraseOptions{
+				UnlockMethod:     app.Cfg.Secrets.UnlockMethod,
+				CreateIfMissing:  true,
+				AllowInteractive: true,
+				Keyring:          app.keyring(),
+				TTY:              app.tty(),
+				WarnWriter:       app.Stderr,
+			})
+			if err != nil {
+				return mapVaultOpenErr(err)
+			}
+			defer v.Close()
 
 			if err := v.ImportPairs(pairs, impScope, resolvedBins, cmd.Flags().Changed("scope"), cmd.Flags().Changed("allow-bin")); err != nil {
 				return WrapExitError(2, err)
@@ -276,6 +308,7 @@ func newSecretCmd(app *App) *cobra.Command {
 				AllowInteractive: true,
 				Keyring:          app.keyring(),
 				TTY:              app.tty(),
+				WarnWriter:       app.Stderr,
 			})
 			if err != nil {
 				return mapVaultOpenErr(err)
@@ -324,6 +357,7 @@ func newSecretCmd(app *App) *cobra.Command {
 				AllowInteractive: true,
 				Keyring:          app.keyring(),
 				TTY:              app.tty(),
+				WarnWriter:       app.Stderr,
 			})
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
@@ -364,12 +398,6 @@ func newSecretCmd(app *App) *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			vaultPath := filepath.Join(app.Cfg.Core.DataDir, "vault.enc")
-			if _, err := os.Stat(vaultPath); errors.Is(err, os.ErrNotExist) {
-				return WrapExitError(1, fmt.Errorf("vault not found at %s", vaultPath))
-			} else if err != nil {
-				return WrapExitError(1, fmt.Errorf("stat vault %q: %w", vaultPath, err))
-			}
-
 			deviceID, err := store.EnsureDeviceID(app.Cfg.Core.DataDir)
 			if err != nil {
 				return WrapExitError(1, err)
@@ -391,9 +419,14 @@ func newSecretCmd(app *App) *cobra.Command {
 
 			var newPW []byte
 			if rotateStdin {
-				raw, err := io.ReadAll(app.Stdin)
+				const maxPassphraseBytes = 16 * 1024
+				raw, err := io.ReadAll(io.LimitReader(app.Stdin, maxPassphraseBytes+1))
 				if err != nil {
 					return WrapExitError(1, fmt.Errorf("read stdin: %w", err))
+				}
+				if len(raw) > maxPassphraseBytes {
+					clear(raw)
+					return NewExitError(2, "new passphrase exceeds maximum length")
 				}
 				trimmed := bytes.TrimRight(raw, "\r\n")
 				newPW = append([]byte(nil), trimmed...)

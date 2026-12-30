@@ -136,13 +136,21 @@ func (b *SSHBackend) dial(ctx context.Context) (*ssh.Client, *sftp.Client, strin
 	if remoteDir == "" {
 		remoteDir = ".local/share/cortex-sync"
 	} else if remoteDir == "~" {
-		if wd, werr := sftpClient.Getwd(); werr == nil {
-			remoteDir = wd
+		wd, werr := sftpClient.Getwd()
+		if werr != nil {
+			_ = sftpClient.Close()
+			_ = sshClient.Close()
+			return nil, nil, "", fmt.Errorf("sftp getwd for ~: %w", werr)
 		}
+		remoteDir = wd
 	} else if strings.HasPrefix(remoteDir, "~/") {
-		if wd, werr := sftpClient.Getwd(); werr == nil {
-			remoteDir = path.Join(wd, remoteDir[2:])
+		wd, werr := sftpClient.Getwd()
+		if werr != nil {
+			_ = sftpClient.Close()
+			_ = sshClient.Close()
+			return nil, nil, "", fmt.Errorf("sftp getwd for ~/: %w", werr)
 		}
+		remoteDir = path.Join(wd, remoteDir[2:])
 	}
 
 	return sshClient, sftpClient, remoteDir, nil
@@ -190,6 +198,12 @@ func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot
 	if err := sftpClient.MkdirAll(remoteDir); err != nil {
 		return fmt.Errorf("sftp mkdir %q: %w", remoteDir, err)
 	}
+	_ = sftpClient.Chmod(remoteDir, 0o700)
+	blobsDir := path.Join(remoteDir, "blobs")
+	if err := sftpClient.MkdirAll(blobsDir); err != nil {
+		return fmt.Errorf("sftp mkdir %q: %w", blobsDir, err)
+	}
+	_ = sftpClient.Chmod(blobsDir, 0o700)
 
 	releaseLock, err := acquireRemoteLock(sftpClient, path.Join(remoteDir, ".cortex-sync.lock"))
 	if err != nil {
@@ -197,16 +211,30 @@ func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot
 	}
 	defer releaseLock()
 
+	curBytes, rerr := sftpReadOptional(sftpClient, path.Join(remoteDir, "manifest.json"))
+	if rerr != nil {
+		return rerr
+	}
+	var curManifest Manifest
+	hasCurManifest := false
+	if len(curBytes) > 0 {
+		if jerr := json.Unmarshal(curBytes, &curManifest); jerr != nil {
+			return fmt.Errorf("ssh corrupt remote manifest.json: %w", jerr)
+		}
+		hasCurManifest = true
+	}
+
+	if hasCurManifest && curManifest.Encrypted && !b.cfg.EncryptRemoteDB {
+		return errors.New("refusing plaintext downgrade: remote manifest is encrypted while local sync.encrypt_remote_db is false")
+	}
+
 	if checkExpected {
 		expectedUpdated := ""
 		if expected != nil {
 			expectedUpdated = expected.UpdatedAt
 		}
-		if curBytes, rerr := sftpReadOptional(sftpClient, path.Join(remoteDir, "manifest.json")); rerr != nil {
-			return rerr
-		} else if len(curBytes) > 0 {
-			var cur Manifest
-			if jerr := json.Unmarshal(curBytes, &cur); jerr == nil && cur.UpdatedAt != expectedUpdated {
+		if hasCurManifest {
+			if curManifest.UpdatedAt != expectedUpdated {
 				return ErrSyncConflict
 			}
 		} else if expectedUpdated != "" {
@@ -218,8 +246,13 @@ func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot
 	if err != nil {
 		return err
 	}
-	snapName := b.snapshotFilename()
-	if err := sftpWriteAtomic(sftpClient, path.Join(remoteDir, snapName), snapBlob); err != nil {
+	snapHash := SHA256Hex(snapBlob)
+	snapExt := ".json"
+	if b.cfg.EncryptRemoteDB {
+		snapExt = ".enc"
+	}
+	snapKey := "blobs/snapshot-" + snapHash + snapExt
+	if err := sftpWriteAtomic(sftpClient, path.Join(remoteDir, snapKey), snapBlob); err != nil {
 		return err
 	}
 
@@ -228,13 +261,17 @@ func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot
 		DeviceID:       snapshot.DeviceID,
 		UpdatedAt:      store.NowUTC(),
 		Encrypted:      b.cfg.EncryptRemoteDB,
-		SnapshotSHA256: SHA256Hex(snapBlob),
+		SnapshotKey:    snapKey,
+		SnapshotSHA256: snapHash,
 	}
 	if len(vaultBytes) > 0 {
-		if err := sftpWriteAtomic(sftpClient, path.Join(remoteDir, "vault.enc"), vaultBytes); err != nil {
+		vaultHash := SHA256Hex(vaultBytes)
+		vaultKey := "blobs/vault-" + vaultHash + ".enc"
+		if err := sftpWriteAtomic(sftpClient, path.Join(remoteDir, vaultKey), vaultBytes); err != nil {
 			return err
 		}
-		manifest.VaultSHA256 = SHA256Hex(vaultBytes)
+		manifest.VaultKey = vaultKey
+		manifest.VaultSHA256 = vaultHash
 	}
 
 	mBytes, err := json.Marshal(manifest)
@@ -244,21 +281,63 @@ func (b *SSHBackend) pushConditional(ctx context.Context, snapshot *SyncSnapshot
 	return sftpWriteAtomic(sftpClient, path.Join(remoteDir, "manifest.json"), mBytes)
 }
 
-func acquireRemoteLock(c *sftp.Client, lockPath string) (func(), error) {
-	f, err := c.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+func serverNow(c *sftp.Client, dir string) (time.Time, error) {
+	probe := path.Join(dir, ".cortex-clock-"+store.NewULID())
+	f, err := c.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		// Clear stale locks older than 2 minutes before failing with ErrSyncConflict.
-		if info, serr := c.Stat(lockPath); serr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+		return time.Time{}, err
+	}
+	_ = f.Close()
+	defer func() { _ = c.Remove(probe) }()
+	info, err := c.Stat(probe)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
+func acquireRemoteLock(c *sftp.Client, lockPath string) (func(), error) {
+	token := store.NewULID()
+	createLock := func() error {
+		f, err := c.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err != nil {
+			return err
+		}
+		_ = f.Chmod(0o600)
+		_, werr := f.Write([]byte(token))
+		cerr := f.Close()
+		if werr != nil {
 			_ = c.Remove(lockPath)
-			f, err = c.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+			return werr
+		}
+		if cerr != nil {
+			_ = c.Remove(lockPath)
+			return cerr
+		}
+		return nil
+	}
+
+	err := createLock()
+	if err != nil {
+		// Compare lock mtime against the remote server's own clock (via probe file) to avoid skew bugs.
+		if info, serr := c.Stat(lockPath); serr == nil {
+			if sNow, terr := serverNow(c, path.Dir(lockPath)); terr == nil && sNow.Sub(info.ModTime()) > 2*time.Minute {
+				stalePath := lockPath + ".stale-" + store.NewULID()
+				if rerr := c.Rename(lockPath, stalePath); rerr == nil {
+					_ = c.Remove(stalePath)
+					err = createLock()
+				}
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: lock busy at %s", ErrSyncConflict, lockPath)
 		}
 	}
-	_, _ = f.Write([]byte(store.NowUTC()))
-	_ = f.Close()
-	return func() { _ = c.Remove(lockPath) }, nil
+	return func() {
+		if cur, rerr := sftpReadOptional(c, lockPath); rerr == nil && strings.TrimSpace(string(cur)) == token {
+			_ = c.Remove(lockPath)
+		}
+	}, nil
 }
 
 func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
@@ -291,37 +370,68 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		return nil, errors.New("refusing unencrypted remote snapshot: sync.encrypt_remote_db is enabled but manifest.encrypted is false")
 	}
 
-	names := []string{b.snapshotFilename()}
-	if !b.cfg.EncryptRemoteDB {
-		names = append(names, "cortex-snapshot.enc")
-	}
 	foundSnap := false
-	for _, n := range names {
-		blob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, n))
+	if hasManifest && strings.TrimSpace(manifest.SnapshotKey) != "" {
+		snapKey := strings.TrimSpace(manifest.SnapshotKey)
+		if err := validateSafeObjectKey(snapKey); err != nil {
+			return nil, fmt.Errorf("ssh manifest snapshot_key: %w", err)
+		}
+		if b.cfg.EncryptRemoteDB && strings.HasSuffix(snapKey, ".json") {
+			return nil, errors.New("refusing plaintext downgrade: sync.encrypt_remote_db is enabled but manifest snapshot_key points to .json")
+		}
+		blob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, snapKey))
 		if err != nil {
 			return nil, err
 		}
-		if len(blob) > 0 {
-			if b.cfg.EncryptRemoteDB {
-				if !hasManifest {
-					return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest.json is missing")
-				}
-				if strings.TrimSpace(manifest.SnapshotSHA256) == "" {
-					return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
-				}
+		if len(blob) == 0 {
+			return nil, fmt.Errorf("ssh missing snapshot blob %q", snapKey)
+		}
+		if b.cfg.EncryptRemoteDB && strings.TrimSpace(manifest.SnapshotSHA256) == "" {
+			return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
+		}
+		if strings.TrimSpace(manifest.SnapshotSHA256) != "" {
+			if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+				return nil, fmt.Errorf("ssh snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
 			}
-			if hasManifest && strings.TrimSpace(manifest.SnapshotSHA256) != "" {
-				if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
-					return nil, fmt.Errorf("ssh snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
-				}
-			}
-			snap, err := decodeSnapshot(blob, b.cfg.EncryptRemoteDB, b.passFn)
+		}
+		snap, err := decodeSnapshot(blob, b.cfg.EncryptRemoteDB, b.passFn)
+		if err != nil {
+			return nil, err
+		}
+		state.Snapshot = snap
+		foundSnap = true
+	} else {
+		names := []string{b.snapshotFilename()}
+		if !b.cfg.EncryptRemoteDB {
+			names = append(names, "cortex-snapshot.enc")
+		}
+		for _, n := range names {
+			blob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, n))
 			if err != nil {
 				return nil, err
 			}
-			state.Snapshot = snap
-			foundSnap = true
-			break
+			if len(blob) > 0 {
+				if b.cfg.EncryptRemoteDB {
+					if !hasManifest {
+						return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest.json is missing")
+					}
+					if strings.TrimSpace(manifest.SnapshotSHA256) == "" {
+						return nil, errors.New("refusing remote snapshot: sync.encrypt_remote_db is enabled but manifest snapshot_sha256 is empty")
+					}
+				}
+				if hasManifest && strings.TrimSpace(manifest.SnapshotSHA256) != "" {
+					if got := SHA256Hex(blob); got != manifest.SnapshotSHA256 {
+						return nil, fmt.Errorf("ssh snapshot SHA-256 mismatch: got %s, manifest expects %s", got, manifest.SnapshotSHA256)
+					}
+				}
+				snap, err := decodeSnapshot(blob, b.cfg.EncryptRemoteDB, b.passFn)
+				if err != nil {
+					return nil, err
+				}
+				state.Snapshot = snap
+				foundSnap = true
+				break
+			}
 		}
 	}
 	if b.cfg.EncryptRemoteDB && !foundSnap {
@@ -334,9 +444,21 @@ func (b *SSHBackend) Pull(ctx context.Context) (*RemoteState, error) {
 		}
 	}
 
-	vaultBlob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, "vault.enc"))
+	vaultKey := "vault.enc"
+	requireVaultKey := false
+	if hasManifest && strings.TrimSpace(manifest.VaultKey) != "" {
+		vaultKey = strings.TrimSpace(manifest.VaultKey)
+		if err := validateSafeObjectKey(vaultKey); err != nil {
+			return nil, fmt.Errorf("ssh manifest vault_key: %w", err)
+		}
+		requireVaultKey = true
+	}
+	vaultBlob, err := sftpReadOptional(sftpClient, path.Join(remoteDir, vaultKey))
 	if err != nil {
 		return nil, err
+	}
+	if requireVaultKey && len(vaultBlob) == 0 {
+		return nil, fmt.Errorf("ssh missing vault blob %q", vaultKey)
 	}
 	if len(vaultBlob) > 0 {
 		if b.cfg.EncryptRemoteDB {
@@ -379,10 +501,15 @@ func (b *SSHBackend) Status(ctx context.Context) (*BackendStatus, error) {
 }
 
 func sftpWriteAtomic(c *sftp.Client, dst string, data []byte) error {
-	tmp := dst + ".tmp"
-	f, err := c.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	tmp := dst + "." + store.NewULID() + ".tmp"
+	f, err := c.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return fmt.Errorf("sftp open %q: %w", tmp, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = c.Remove(tmp)
+		return fmt.Errorf("sftp chmod %q: %w", tmp, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
@@ -400,7 +527,6 @@ func sftpWriteAtomic(c *sftp.Client, dst string, data []byte) error {
 			return fmt.Errorf("sftp rename %q -> %q: %w", tmp, dst, rerr)
 		}
 	}
-	_ = c.Chmod(dst, 0o600)
 	return nil
 }
 
@@ -413,5 +539,12 @@ func sftpReadOptional(c *sftp.Client, p string) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxRemoteBlobBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRemoteBlobBytes {
+		return nil, fmt.Errorf("sftp file %q exceeds maximum supported size (%d bytes)", p, maxRemoteBlobBytes)
+	}
+	return data, nil
 }

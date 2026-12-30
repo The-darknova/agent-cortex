@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"slices"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/pipeline"
@@ -24,10 +27,11 @@ type App struct {
 	JSONFlag    bool
 	ConfigFlag  string
 
-	ConfigPath string
-	ConfigExp  bool
-	Cfg        *config.Config
-	JSONMode   bool
+	ConfigPath    string
+	ConfigExp     bool
+	ConfigLoadErr error
+	Cfg           *config.Config
+	JSONMode      bool
 
 	// Injectable hooks for tests (nil defaults to OS implementations).
 	Keyring   vault.Keyring
@@ -142,7 +146,9 @@ func (a *App) ResolveModeWithoutRequiredConfig(cmd *cobra.Command) error {
 	cfg, err := config.LoadOrDefault(p, false)
 	if err == nil {
 		a.Cfg = cfg
+		a.ConfigLoadErr = nil
 	} else {
+		a.ConfigLoadErr = err
 		def := config.DefaultConfig()
 		_ = def.ExpandPaths()
 		a.Cfg = def
@@ -232,7 +238,10 @@ func ExecuteArgsWithApp(app *App, args []string) int {
 	root := NewRootCmd(app)
 	root.SetArgs(args)
 
-	err := root.Execute()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	err := root.ExecuteContext(ctx)
 	if err == nil {
 		return 0
 	}
@@ -247,10 +256,31 @@ func ExecuteArgsWithApp(app *App, args []string) int {
 
 	if !silent {
 		jsonErr := app.JSONMode
-		if !jsonErr && slices.Contains(args, "--json") && !slices.Contains(args, "--compact") {
+		if !jsonErr && wantsJSONBeforePreRun(args) {
 			jsonErr = true
 		}
 		WriteError(app.Stderr, jsonErr, code, err)
 	}
 	return code
+}
+
+func wantsJSONBeforePreRun(args []string) bool {
+	hasJSON := false
+	hasCompact := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--json" || a == "--json=true":
+			hasJSON = true
+		case a == "--compact" || a == "--compact=true":
+			hasCompact = true
+		case strings.HasPrefix(a, "--json="):
+			hasJSON = false
+		case strings.HasPrefix(a, "--compact="):
+			hasCompact = false
+		}
+	}
+	return hasJSON && !hasCompact
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/term"
@@ -60,8 +62,27 @@ func (DevTTYPrompt) ReadPassphrase(prompt string) ([]byte, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	fd := int(f.Fd())
+	oldState, stateErr := term.GetState(fd)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	doneCh := make(chan struct{})
+	defer func() {
+		close(doneCh)
+		signal.Stop(sigCh)
+	}()
+	if stateErr == nil {
+		go func() {
+			select {
+			case <-sigCh:
+				_ = term.Restore(fd, oldState)
+			case <-doneCh:
+			}
+		}()
+	}
+
 	_, _ = fmt.Fprint(f, prompt)
-	pw, err := term.ReadPassword(int(f.Fd()))
+	pw, err := term.ReadPassword(fd)
 	_, _ = fmt.Fprintln(f)
 	if err != nil {
 		return nil, err
@@ -101,9 +122,20 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 		return []byte(env), false, nil
 	}
 
-	if opts.UnlockMethod == "os_keyring" && opts.Keyring != nil {
-		if secret, kerr := opts.Keyring.Get(KeyringService, KeyringAccount); kerr == nil && secret != "" {
+	warnW := opts.WarnWriter
+	if warnW == nil {
+		warnW = os.Stderr
+	}
+
+	// Only reuse OS keyring automatically when unlocking an existing vault.
+	// On initial creation (Creating=true), prompt and confirm so a stale keyring entry is not silently reused.
+	if !opts.Creating && opts.UnlockMethod == "os_keyring" && opts.Keyring != nil {
+		secret, kerr := opts.Keyring.Get(KeyringService, KeyringAccount)
+		if kerr == nil && secret != "" {
 			return []byte(secret), false, nil
+		}
+		if kerr != nil && !errors.Is(kerr, keyring.ErrNotFound) {
+			_, _ = fmt.Fprintf(warnW, "warning: OS keyring lookup failed: %v\n", kerr)
 		}
 	}
 
@@ -118,7 +150,7 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 			return nil, true, ErrNoPassphrase
 		}
 		p2, cerr := opts.TTY.ReadPassphrase("Confirm shared vault passphrase: ")
-		if cerr != nil {
+		if cerr != nil || len(p2) == 0 {
 			clear(p1)
 			clear(p2)
 			return nil, true, ErrNoPassphrase
@@ -130,7 +162,9 @@ func ResolvePassphrase(opts PassphraseOptions) (pw []byte, fromTTY bool, err err
 			return nil, true, fmt.Errorf("%w: passphrases do not match", ErrAuthDenied)
 		}
 		if opts.UnlockMethod == "os_keyring" && opts.Keyring != nil {
-			_ = opts.Keyring.Set(KeyringService, KeyringAccount, string(p1))
+			if kerr := opts.Keyring.Set(KeyringService, KeyringAccount, string(p1)); kerr != nil {
+				_, _ = fmt.Fprintf(warnW, "warning: failed to save vault passphrase to OS keyring: %v\n", kerr)
+			}
 		}
 		return p1, true, nil
 	}

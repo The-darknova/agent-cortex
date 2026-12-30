@@ -12,9 +12,11 @@ sha256sums=('72ad0223745442b79ff0911de16c01f569e1096661ea1fc03b368f9e3ba4ae71')
 build() {
   cd "${pkgname}-${pkgver}"
   export CGO_ENABLED=0
-  local ldflags="-s -w -X github.com/The-darknova/agent-cortex/internal/cli.Version=${pkgver} -X github.com/The-darknova/agent-cortex/internal/cli.Commit=aur -X github.com/The-darknova/agent-cortex/internal/cli.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local build_date
+  build_date="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%dT%H:%M:%SZ)"
+  local ldflags="-s -w -X github.com/The-darknova/agent-cortex/internal/cli.Version=${pkgver} -X github.com/The-darknova/agent-cortex/internal/cli.Commit=aur -X github.com/The-darknova/agent-cortex/internal/cli.BuildDate=${build_date}"
   mkdir -p bin completions
-  go build -trimpath -ldflags="${ldflags}" -o bin/cortex ./cmd/cortex
+  go build -mod=readonly -trimpath -ldflags="${ldflags}" -o bin/cortex ./cmd/cortex
   ./bin/cortex completion bash > completions/cortex.bash
   ./bin/cortex completion zsh > completions/_cortex
   ./bin/cortex completion fish > completions/cortex.fish

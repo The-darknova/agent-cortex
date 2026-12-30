@@ -57,7 +57,7 @@ func newRememberCmd(app *App) *cobra.Command {
 				}
 				detail, err := cs.SetEntity(cmd.Context(), store.SetEntityInput{
 					CanonicalName: name,
-					Type:          "concept",
+					Type:          "",
 					Summary:       &stmt,
 					Attributes:    attrs,
 					Source:        "user_direct",

@@ -66,6 +66,8 @@ func TestPhase3BlackBoxAcceptance(t *testing.T) {
 					prompt := env.Contents[0].Parts[0].Text
 					if idx := strings.Index(prompt, "\n\nINPUT:\n"); idx >= 0 {
 						_ = json.Unmarshal([]byte(prompt[idx+len("\n\nINPUT:\n"):]), &capturedReq)
+					} else {
+						_ = json.Unmarshal([]byte(prompt), &capturedReq)
 					}
 				}
 

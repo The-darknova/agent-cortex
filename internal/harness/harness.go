@@ -147,18 +147,42 @@ func InstallHook(name, targetDir string) (*InstallResult, error) {
 	}
 
 	scriptPath := filepath.Join(dir, info.ScriptName)
-	if err := os.WriteFile(scriptPath, []byte(info.ScriptContent), 0o755); err != nil {
-		return nil, fmt.Errorf("write hook script %q: %w", scriptPath, err)
+	tmpFile, err := os.CreateTemp(dir, ".hook-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp hook script in %q: %w", dir, err)
 	}
-	if err := os.Chmod(scriptPath, 0o755); err != nil {
-		return nil, fmt.Errorf("chmod hook script %q: %w", scriptPath, err)
+	tmpPath := tmpFile.Name()
+	if cerr := tmpFile.Chmod(0o755); cerr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("chmod hook script %q: %w", tmpPath, cerr)
+	}
+	if _, werr := tmpFile.Write([]byte(info.ScriptContent)); werr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("write hook script %q: %w", tmpPath, werr)
+	}
+	if cerr := tmpFile.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("close hook script %q: %w", tmpPath, cerr)
+	}
+	if rerr := os.Rename(tmpPath, scriptPath); rerr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("rename hook script %q: %w", scriptPath, rerr)
 	}
 
 	snippetPath := filepath.Join(dir, info.SnippetName)
-	if _, statErr := os.Stat(snippetPath); errors.Is(statErr, os.ErrNotExist) {
-		if err := os.WriteFile(snippetPath, []byte(info.SnippetContent), 0o644); err != nil {
-			return nil, fmt.Errorf("write snippet %q: %w", snippetPath, err)
+	if f, err := os.OpenFile(snippetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		_, werr := f.Write([]byte(info.SnippetContent))
+		cerr := f.Close()
+		if werr != nil {
+			return nil, fmt.Errorf("write snippet %q: %w", snippetPath, werr)
 		}
+		if cerr != nil {
+			return nil, fmt.Errorf("close snippet %q: %w", snippetPath, cerr)
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create snippet %q: %w", snippetPath, err)
 	}
 
 	return &InstallResult{

@@ -71,11 +71,17 @@ func newSyncCmd(app *App) *cobra.Command {
 			_, statErr := os.Stat(vaultPath)
 			creating := errors.Is(statErr, os.ErrNotExist)
 			if creating {
-				if probe, perr := cortexsync.NewBackend(app.Cfg.Sync, nil); perr == nil {
-					if st, serr := probe.Status(cmd.Context()); serr == nil && st.HasRemote {
-						// Joining an existing remote sync state: prompt to unlock, not create.
-						creating = false
-					}
+				probe, perr := cortexsync.NewBackend(app.Cfg.Sync, nil)
+				if perr != nil {
+					return WrapExitError(2, perr)
+				}
+				st, serr := probe.Status(cmd.Context())
+				if serr != nil {
+					return WrapExitError(1, fmt.Errorf("check remote sync status before creating local vault: %w", serr))
+				}
+				if st.HasRemote {
+					// Joining an existing remote sync state: prompt to unlock, not create.
+					creating = false
 				}
 			}
 			passFn := makeSyncPassphraseProvider(app, creating, true)
@@ -147,7 +153,7 @@ func newSyncCmd(app *App) *cobra.Command {
 			}
 			defer func() { _ = cs.Close() }()
 
-			be, err := cortexsync.NewBackend(app.Cfg.Sync, makeSyncPassphraseProvider(app, false, true))
+			be, err := cortexsync.NewBackend(app.Cfg.Sync, nil)
 			if err != nil {
 				return WrapExitError(2, err)
 			}

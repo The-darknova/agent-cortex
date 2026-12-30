@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/The-darknova/agent-cortex/internal/config"
 	"github.com/The-darknova/agent-cortex/internal/store"
 	"github.com/The-darknova/agent-cortex/internal/vault"
 )
 
-const SnapshotSchemaVersion = 1
+const (
+	SnapshotSchemaVersion = 1
+	maxRemoteBlobBytes    = 32 * 1024 * 1024
+)
 
 // ErrSyncConflict indicates the remote manifest changed between pre-push Pull and Push.
 var ErrSyncConflict = errors.New("sync conflict: remote state changed concurrently")
@@ -99,6 +103,7 @@ func encodeSnapshot(snap *SyncSnapshot, encrypt bool, passFn PassphraseProvider)
 	if !encrypt {
 		return raw, nil
 	}
+	defer clear(raw)
 	if passFn == nil {
 		return nil, errors.New("encrypt_remote_db enabled but no passphrase provider available")
 	}
@@ -130,14 +135,25 @@ func decodeSnapshot(blob []byte, requireEncrypted bool, passFn PassphraseProvide
 		defer clear(pw)
 		dec, err := vault.EnvelopeDecrypt(blob, pw)
 		if err != nil {
+			if errors.Is(err, vault.ErrDecryptFailed) {
+				return nil, fmt.Errorf("%w: decrypt remote snapshot: %w", vault.ErrAuthDenied, err)
+			}
 			return nil, fmt.Errorf("decrypt remote snapshot: %w", err)
 		}
 		defer clear(dec)
 		raw = dec
 	}
 	var snap SyncSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
 		return nil, fmt.Errorf("decode remote snapshot: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("decode remote snapshot: unexpected trailing data")
+	}
+	if snap.SchemaVersion <= 0 || snap.SchemaVersion > SnapshotSchemaVersion {
+		return nil, fmt.Errorf("unsupported remote snapshot schema_version %d (supported: 1..%d; upgrade cortex)", snap.SchemaVersion, SnapshotSchemaVersion)
 	}
 	return &snap, nil
 }
