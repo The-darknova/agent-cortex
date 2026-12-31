@@ -59,3 +59,17 @@ func TestIngestNativeToolUseSkipAndWorkspaceFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestSkipsDigestSubprocess(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := writeTestConfig(t, tmp, "compact")
+	t.Setenv("CORTEX_DIGEST_SUBPROCESS", "1")
+
+	code, out, errOut := runCLI(t, "hello from subprocess", "--config", cfgPath, "--json", "ingest", "--harness", "claude-code", "--session", "s-sub", "--stdin")
+	if code != 0 {
+		t.Fatalf("expected exit 0 under CORTEX_DIGEST_SUBPROCESS=1, got %d err=%s", code, errOut)
+	}
+	if !strings.Contains(out, `"skipped":"digest_subprocess"`) {
+		t.Fatalf("unexpected stdout: %s", out)
+	}
+}

@@ -27,6 +27,10 @@ func newConfigCmd(app *App) *cobra.Command {
 				})
 			}
 			c := app.Cfg
+			workerHarnessLine := ""
+			if c.Pipeline.WorkerHarness != "" {
+				workerHarnessLine = fmt.Sprintf("pipeline.worker_harness=%s\n", c.Pipeline.WorkerHarness)
+			}
 			_, err := fmt.Fprintf(app.Stdout,
 				"config_path=%s\n"+
 					"core.data_dir=%s\n"+
@@ -39,6 +43,7 @@ func newConfigCmd(app *App) *cobra.Command {
 					"pipeline.worker_provider=%s\n"+
 					"pipeline.worker_model=%s\n"+
 					"pipeline.worker_api_key_env=%s\n"+
+					"%s"+
 					"pipeline.auto_merge_confidence=%.2f\n"+
 					"pipeline.self_improve=%t\n"+
 					"pipeline.max_chunks_per_digest=%d\n"+
@@ -60,6 +65,7 @@ func newConfigCmd(app *App) *cobra.Command {
 				c.Pipeline.WorkerProvider,
 				c.Pipeline.WorkerModel,
 				c.Pipeline.WorkerAPIKeyEnv,
+				workerHarnessLine,
 				c.Pipeline.AutoMergeConfidence,
 				c.Pipeline.SelfImprove,
 				c.Pipeline.MaxChunksPerDigest,

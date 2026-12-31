@@ -41,6 +41,16 @@ func newIngestCmd(app *App) *cobra.Command {
 		Short: "Ingest conversation turns or command outputs into staging.db",
 		Args:  UsageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if os.Getenv("CORTEX_DIGEST_SUBPROCESS") == "1" {
+				if app.JSONMode {
+					return WriteJSON(app.Stdout, map[string]any{
+						"ingested": 0,
+						"skipped":  "digest_subprocess",
+					})
+				}
+				_, err := fmt.Fprintln(app.Stdout, "ingested=0 skipped=digest_subprocess")
+				return WrapExitError(1, err)
+			}
 			if strings.TrimSpace(harnessFlag) == "" {
 				return NewExitError(2, "--harness is required")
 			}

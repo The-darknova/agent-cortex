@@ -38,17 +38,36 @@ type HarnessesConfig struct {
 }
 
 type PipelineConfig struct {
-	Schedule            string  `toml:"schedule" json:"schedule"`
-	StagingTTLHours     int     `toml:"staging_ttl_hours" json:"staging_ttl_hours"`
-	PurgeOnlyProcessed  bool    `toml:"purge_only_processed" json:"purge_only_processed"`
-	WorkerProvider      string  `toml:"worker_provider" json:"worker_provider"`
-	WorkerModel         string  `toml:"worker_model" json:"worker_model"`
-	WorkerAPIKeyEnv     string  `toml:"worker_api_key_env" json:"worker_api_key_env"`
-	WorkerBaseURL       string  `toml:"worker_base_url" json:"worker_base_url"`
-	AutoMergeConfidence float64 `toml:"auto_merge_confidence" json:"auto_merge_confidence"`
-	SelfImprove         bool    `toml:"self_improve" json:"self_improve"`
-	MaxChunksPerDigest  int     `toml:"max_chunks_per_digest" json:"max_chunks_per_digest"`
-	SchedulerBackend    string  `toml:"scheduler_backend" json:"scheduler_backend"`
+	Schedule            string   `toml:"schedule" json:"schedule"`
+	StagingTTLHours     int      `toml:"staging_ttl_hours" json:"staging_ttl_hours"`
+	PurgeOnlyProcessed  bool     `toml:"purge_only_processed" json:"purge_only_processed"`
+	WorkerProvider      string   `toml:"worker_provider" json:"worker_provider"`
+	WorkerModel         string   `toml:"worker_model" json:"worker_model"`
+	WorkerAPIKeyEnv     string   `toml:"worker_api_key_env" json:"worker_api_key_env"`
+	WorkerBaseURL       string   `toml:"worker_base_url" json:"worker_base_url"`
+	WorkerHarness       string   `toml:"worker_harness" json:"worker_harness"`
+	WorkerHarnessBin    string   `toml:"worker_harness_bin" json:"worker_harness_bin"`
+	WorkerHarnessArgs   []string `toml:"worker_harness_args" json:"worker_harness_args"`
+	AutoMergeConfidence float64  `toml:"auto_merge_confidence" json:"auto_merge_confidence"`
+	SelfImprove         bool     `toml:"self_improve" json:"self_improve"`
+	MaxChunksPerDigest  int      `toml:"max_chunks_per_digest" json:"max_chunks_per_digest"`
+	SchedulerBackend    string   `toml:"scheduler_backend" json:"scheduler_backend"`
+}
+
+// NormalizeWorkerHarness canonicalizes supported harness worker names and aliases.
+func NormalizeWorkerHarness(raw string) string {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case "agy":
+		return "agy"
+	case "claude", "claude-code":
+		return "claude-code"
+	case "codex":
+		return "codex"
+	case "gemini", "gemini-cli":
+		return "gemini-cli"
+	default:
+		return s
+	}
 }
 
 type SecretsConfig struct {
@@ -100,6 +119,9 @@ func DefaultConfig() *Config {
 			WorkerModel:         "gemini-2.5-flash",
 			WorkerAPIKeyEnv:     "CORTEX_LLM_KEY",
 			WorkerBaseURL:       "",
+			WorkerHarness:       "",
+			WorkerHarnessBin:    "",
+			WorkerHarnessArgs:   []string{},
 			AutoMergeConfidence: 0.85,
 			SelfImprove:         true,
 			MaxChunksPerDigest:  200,
@@ -207,6 +229,13 @@ func (c *Config) ExpandPaths() error {
 		}
 		c.Harnesses.WatchDirs[i] = expanded
 	}
+	if c.Pipeline.WorkerHarnessBin != "" {
+		expanded, err := ExpandPath(strings.TrimSpace(c.Pipeline.WorkerHarnessBin))
+		if err != nil {
+			return fmt.Errorf("pipeline.worker_harness_bin: %w", err)
+		}
+		c.Pipeline.WorkerHarnessBin = expanded
+	}
 	if c.Sync.SSHKeyPath != "" {
 		expanded, err := ExpandPath(strings.TrimSpace(c.Sync.SSHKeyPath))
 		if err != nil {
@@ -269,6 +298,9 @@ func Load(path string) (*Config, error) {
 			keys = append(keys, k.String())
 		}
 		return nil, fmt.Errorf("unknown config key(s) in %q: %s", path, strings.Join(keys, ", "))
+	}
+	if cfg.Pipeline.WorkerProvider == "harness" && !md.IsDefined("pipeline", "worker_model") {
+		cfg.Pipeline.WorkerModel = ""
 	}
 	if err := cfg.ExpandPaths(); err != nil {
 		return nil, err
@@ -380,21 +412,45 @@ func (c *Config) Validate() error {
 	if c.Pipeline.StagingTTLHours < 1 || c.Pipeline.StagingTTLHours > 87600 {
 		errs = append(errs, fmt.Sprintf("pipeline.staging_ttl_hours must be in [1, 87600] (got %d)", c.Pipeline.StagingTTLHours))
 	}
-	if !slices.Contains([]string{"gemini", "openai", "ollama"}, c.Pipeline.WorkerProvider) {
-		errs = append(errs, fmt.Sprintf("pipeline.worker_provider must be one of gemini, openai, ollama (got %q)", c.Pipeline.WorkerProvider))
+	if !slices.Contains([]string{"gemini", "openai", "ollama", "harness"}, c.Pipeline.WorkerProvider) {
+		errs = append(errs, fmt.Sprintf("pipeline.worker_provider must be one of gemini, openai, ollama, harness (got %q)", c.Pipeline.WorkerProvider))
 	}
 	model := strings.TrimSpace(c.Pipeline.WorkerModel)
-	if model == "" {
+	if model == "" && c.Pipeline.WorkerProvider != "harness" {
 		errs = append(errs, "pipeline.worker_model must not be empty")
-	} else if strings.ContainsAny(model, "?#\\\r\n\t \x00") || strings.Contains(model, "..") {
-		errs = append(errs, fmt.Sprintf("pipeline.worker_model contains disallowed characters: %q", model))
+	} else if model != "" {
+		if strings.ContainsAny(model, "?#\\\r\n\t \x00") || strings.Contains(model, "..") {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_model contains disallowed characters: %q", model))
+		} else if c.Pipeline.WorkerProvider == "harness" && strings.HasPrefix(model, "-") {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_model must not start with '-': %q", model))
+		}
+	}
+	allowedHarnesses := []string{"agy", "claude-code", "codex", "gemini-cli"}
+	if c.Pipeline.WorkerProvider == "harness" {
+		nh := NormalizeWorkerHarness(c.Pipeline.WorkerHarness)
+		if !slices.Contains(allowedHarnesses, nh) {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_harness must be one of agy, claude-code, codex, gemini-cli when worker_provider is \"harness\" (got %q)", c.Pipeline.WorkerHarness))
+		}
+	} else if strings.TrimSpace(c.Pipeline.WorkerHarness) != "" {
+		nh := NormalizeWorkerHarness(c.Pipeline.WorkerHarness)
+		if !slices.Contains(allowedHarnesses, nh) {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_harness must be one of agy, claude-code, codex, gemini-cli (got %q)", c.Pipeline.WorkerHarness))
+		}
+	}
+	if strings.ContainsAny(c.Pipeline.WorkerHarnessBin, "\r\n\x00") {
+		errs = append(errs, "pipeline.worker_harness_bin must not contain newlines or NUL bytes")
+	}
+	for i, arg := range c.Pipeline.WorkerHarnessArgs {
+		if strings.ContainsAny(arg, "\r\n\x00") {
+			errs = append(errs, fmt.Sprintf("pipeline.worker_harness_args[%d] must not contain newlines or NUL bytes", i))
+		}
 	}
 	if math.IsNaN(c.Pipeline.AutoMergeConfidence) || math.IsInf(c.Pipeline.AutoMergeConfidence, 0) ||
 		c.Pipeline.AutoMergeConfidence < 0.0 || c.Pipeline.AutoMergeConfidence > 1.0 {
 		errs = append(errs, fmt.Sprintf("pipeline.auto_merge_confidence must be in [0.0, 1.0] (got %v)", c.Pipeline.AutoMergeConfidence))
 	}
-	if c.Pipeline.WorkerProvider != "ollama" && strings.TrimSpace(c.Pipeline.WorkerAPIKeyEnv) == "" {
-		errs = append(errs, "pipeline.worker_api_key_env must not be empty for non-ollama worker_provider")
+	if c.Pipeline.WorkerProvider != "ollama" && c.Pipeline.WorkerProvider != "harness" && strings.TrimSpace(c.Pipeline.WorkerAPIKeyEnv) == "" {
+		errs = append(errs, "pipeline.worker_api_key_env must not be empty for non-ollama/non-harness worker_provider")
 	}
 	if raw := strings.TrimSpace(c.Pipeline.WorkerBaseURL); raw != "" {
 		if err := validateEndpointURL(raw, "http", "https"); err != nil {

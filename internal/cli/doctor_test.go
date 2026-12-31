@@ -327,3 +327,38 @@ func TestDoctorCheckRemoteLLMProbeStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorHarnessWorkerCheck(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "config.toml")
+	fakeBin := filepath.Join(tmp, "fake-agy")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "[core]\ndata_dir = \"" + dataDir + "\"\n[pipeline]\nworker_provider = \"harness\"\nworker_harness = \"agy\"\nworker_harness_bin = \"" + fakeBin + "\"\n[secrets]\nunlock_method = \"passphrase\"\n[sync]\nbackend = \"none\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := ExecuteArgs([]string{"--config", cfgPath, "init"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: code=%d err=%s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := ExecuteArgs([]string{"--config", cfgPath, "--json", "doctor"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("doctor failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	var resp struct {
+		Checks []DoctorCheck `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid doctor json: %v (%s)", err, out.String())
+	}
+	lc := findDoctorCheck(t, resp.Checks, "llm_worker")
+	if lc.Status != "ok" || !strings.Contains(lc.Detail, "provider=harness") || !strings.Contains(lc.Detail, "harness=agy") {
+		t.Fatalf("llm_worker = %+v, want ok harness=agy", lc)
+	}
+}

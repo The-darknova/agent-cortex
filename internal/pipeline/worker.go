@@ -146,6 +146,14 @@ func NewWorkerClient(cfg config.PipelineConfig) (WorkerClient, error) {
 			return nil, err
 		}
 		return &OllamaClient{BaseURL: baseURL, Model: cfg.WorkerModel, APIKey: apiKey, HTTP: httpClient}, nil
+	case "harness":
+		return &HarnessWorkerClient{
+			Harness:   cfg.WorkerHarness,
+			Binary:    cfg.WorkerHarnessBin,
+			Model:     cfg.WorkerModel,
+			ExtraArgs: cfg.WorkerHarnessArgs,
+			Timeout:   defaultHarnessWorkerTimeout,
+		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported worker_provider %q", cfg.WorkerProvider)
 	}

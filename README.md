@@ -10,7 +10,7 @@ Local-first, harness-agnostic shared knowledge factory, zero-exposure secrets br
   - `staging.db`: Local-only raw session turns (`sessions`, `chunks`, `chunks_fts`) purged automatically after `pipeline.staging_ttl_hours`.
 - **Progressive Context Injection**: `cortex index` (<200 tokens) -> `cortex recall` / `cortex log search` (pointers + <=20-word snippets) -> `cortex log slice`.
 - **Zero-Exposure Secrets & Execution Broker**: `CRTXV1` Argon2id + AES-256-GCM encrypted `vault.enc`, no plaintext export commands, canonical `allowed_bins` checks, and streaming multi-encoding output scrubbing (`raw`, `base64`, `hex`, `url`) in `cortex exec`.
-- **4-Stage Consolidation & Self-Improvement**: Deduplicates staging chunks, extracts error-to-recovery lessons (`gemini`, `openai`, `ollama`), gates merges by confidence/conflicts, and manages interactive/non-interactive `cortex review` and `cortex schedule` (`systemd --user` / `cron`).
+- **4-Stage Consolidation & Self-Improvement**: Deduplicates staging chunks, extracts error-to-recovery lessons (`gemini`, `openai`, `ollama`, or `harness` delegation via `agy`/`claude-code`/`codex`/`gemini-cli`), gates merges by confidence/conflicts, and manages interactive/non-interactive `cortex review` and `cortex schedule` (`systemd --user` / `cron`).
 - **Multi-PC Sync**: Deterministic row-level LWW merge across `ssh` (SFTP), `s3` (S3/R2/MinIO SigV4), and `turso` (libSQL HTTP) with optional `CRTXV1` remote DB encryption and ciphertext-only `vault.enc` transfer.
 
 ## Build & Install
@@ -107,6 +107,7 @@ Engineering specs, roadmap, ADRs, and reference docs live under `docs/`:
 - [Roadmap](docs/ROADMAP.md)
 - [ADR 0001: Initial Architecture](docs/adr/0001-initial-architecture.md)
 - [Architecture](docs/architecture.md)
+- [Worker LLM Guide](docs/worker.md)
 - [Security Model](docs/security.md)
 - [Installation Guide](docs/install.md)
 - [Multi-PC Sync & Setup Guide](docs/sync.md)

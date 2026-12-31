@@ -14,6 +14,6 @@
    - **Slice**: `cortex log slice <chunk_id> --window N` fetches only the exact turn window around a pointer.
 4. **4-Stage Consolidation Pipeline (`cortex digest`)**:
    - **Stage 1**: Fetches up to `pipeline.max_chunks_per_digest` unprocessed chunks, deduplicates by `content_hash`, strips ANSI escapes, and pairs error-to-recovery turns (`exit_code != 0` followed by `exit_code == 0`).
-   - **Stage 2**: Calls configured HTTP `WorkerClient` (`gemini`, `openai`, or `ollama`) requesting strict JSON (`entities_upsert`, `rules_upsert`, `lessons_learned`, `refinements`). Aborts atomically before Stage 4 on any error.
+   - **Stage 2**: Calls configured `WorkerClient` (HTTP: `gemini`, `openai`, `ollama`; or local subscription harness delegation: `harness` with `agy`, `claude-code`, `codex`, `gemini-cli`) requesting strict JSON (`entities_upsert`, `rules_upsert`, `lessons_learned`, `refinements`). Aborts atomically before Stage 4 on any error.
    - **Stage 3**: Applies confidence-gated merges into `cortex.db`. Items below `pipeline.auto_merge_confidence` or conflicting with `user_direct` records are queued under `pending_review` (`entity_review`, `refinement_review`, or rule rows) for `cortex review`.
    - **Stage 4**: Marks batch chunks `processed = 1`, purges expired staging chunks older than `staging_ttl_hours`, optimizes FTS5 indexes, records `last_digest_at`, and optionally triggers non-fatal auto-sync.

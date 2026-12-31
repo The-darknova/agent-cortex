@@ -233,3 +233,47 @@ func TestExpandWatchDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigWorkerHarnessValidationAndDefaultModelClearing(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	raw := `[core]
+data_dir = "` + filepath.Join(tmp, "data") + `"
+[pipeline]
+worker_provider = "harness"
+worker_harness = "claude"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load harness config failed: %v", err)
+	}
+	if cfg.Pipeline.WorkerModel != "" {
+		t.Fatalf("expected omitted worker_model to clear for harness provider, got %q", cfg.Pipeline.WorkerModel)
+	}
+	if NormalizeWorkerHarness(cfg.Pipeline.WorkerHarness) != "claude-code" {
+		t.Fatalf("NormalizeWorkerHarness(claude) = %q, want claude-code", NormalizeWorkerHarness(cfg.Pipeline.WorkerHarness))
+	}
+
+	// Leading '-' in worker_model rejected for harness provider.
+	cfg.Pipeline.WorkerModel = "--dangerously-skip-permissions"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected leading '-' worker_model rejection for harness")
+	}
+	cfg.Pipeline.WorkerModel = ""
+
+	// Invalid harness name rejected.
+	cfg.Pipeline.WorkerHarness = "unknown"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected invalid worker_harness rejection")
+	}
+	cfg.Pipeline.WorkerHarness = "agy"
+
+	// Newline in worker_harness_args rejected.
+	cfg.Pipeline.WorkerHarnessArgs = []string{"--effort\nlow"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected newline in worker_harness_args rejection")
+	}
+}

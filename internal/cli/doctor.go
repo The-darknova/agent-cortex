@@ -305,6 +305,23 @@ func checkDoctorLLM(ctx context.Context, app *App, checkRemote bool) DoctorCheck
 	status := "ok"
 	notes := []string{fmt.Sprintf("provider=%s model=%s", p, m)}
 
+	if p == "harness" {
+		h := config.NormalizeWorkerHarness(app.Cfg.Pipeline.WorkerHarness)
+		modelLabel := m
+		if strings.TrimSpace(modelLabel) == "" {
+			modelLabel = "default"
+		}
+		notes = []string{fmt.Sprintf("provider=harness harness=%s model=%s", h, modelLabel)}
+		binPath, berr := pipeline.ResolveHarnessBinary(h, app.Cfg.Pipeline.WorkerHarnessBin)
+		if berr != nil {
+			status = "warn"
+			notes = append(notes, berr.Error())
+		} else {
+			notes = append(notes, fmt.Sprintf("bin=%s", binPath))
+		}
+		return DoctorCheck{Name: "llm_worker", Status: status, Detail: strings.Join(notes, "; ")}
+	}
+
 	if p != "ollama" {
 		if envName == "" || os.Getenv(envName) == "" {
 			status = "warn"
