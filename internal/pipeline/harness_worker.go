@@ -19,6 +19,7 @@ import (
 const (
 	defaultHarnessWorkerTimeout = 180 * time.Second
 	maxHarnessOutputBytes       = 8 * 1024 * 1024
+	maxAgyInlinePromptBytes     = 100 * 1024
 )
 
 var harnessStrippedEnvVars = map[string]struct{}{
@@ -90,7 +91,7 @@ func BuildHarnessCommandArgs(harness, model string, extraArgs []string, outputFi
 	var args []string
 	switch nh {
 	case "agy":
-		args = []string{"--print", "--output-format", "text", "--disable-slash-commands", "--mode", "plan"}
+		args = []string{"--output-format", "text", "--disable-slash-commands", "--sandbox"}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
@@ -146,6 +147,17 @@ func (c *HarnessWorkerClient) Consolidate(ctx context.Context, req DigestRequest
 	args, err := BuildHarnessCommandArgs(nh, c.Model, c.ExtraArgs, outputFile)
 	if err != nil {
 		return nil, err
+	}
+	if nh == "agy" {
+		if len(prompt) <= maxAgyInlinePromptBytes {
+			args = append(args, "--print="+prompt)
+		} else {
+			promptFile := filepath.Join(tmpDir, "prompt.txt")
+			if werr := os.WriteFile(promptFile, []byte(prompt), 0o600); werr != nil {
+				return nil, fmt.Errorf("write agy prompt file: %w", werr)
+			}
+			args = append(args, "--print=Read prompt.txt in the current working directory and follow all instructions in it. Respond ONLY with a single valid JSON object matching the schema.")
+		}
 	}
 
 	timeout := c.Timeout

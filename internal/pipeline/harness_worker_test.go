@@ -19,7 +19,7 @@ func TestBuildHarnessCommandArgs(t *testing.T) {
 		extra   []string
 		wantSub []string
 	}{
-		{"agy", "gemini-3-flash", []string{"--effort", "low"}, []string{"--print", "--disable-slash-commands", "--mode", "plan", "--model", "gemini-3-flash", "--effort", "low"}},
+		{"agy", "gemini-3-flash", []string{"--effort", "low"}, []string{"--output-format", "text", "--disable-slash-commands", "--sandbox", "--model", "gemini-3-flash", "--effort", "low"}},
 		{"claude", "sonnet", nil, []string{"--print", "--no-session-persistence", "--tools", "", "--model", "sonnet"}},
 		{"codex", "", nil, []string{"exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", "/tmp/out.txt", "-"}},
 		{"gemini", "gemini-2.5-flash", nil, []string{"-p", "", "--output-format", "text", "--model", "gemini-2.5-flash"}},
@@ -125,7 +125,60 @@ fi
 					t.Fatalf("%s: expected %q in recorded invocation:\n%s", h, must, rec)
 				}
 			}
+			if h == "agy" {
+				for _, agyMust := range []string{"--print=", "--sandbox"} {
+					if !strings.Contains(rec, agyMust) {
+						t.Fatalf("agy: expected %q in recorded invocation:\n%s", agyMust, rec)
+					}
+				}
+			}
 		})
+	}
+}
+
+func TestHarnessWorkerAgyLargePromptFallback(t *testing.T) {
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "fake-agy.sh")
+	recordFile := filepath.Join(dir, "recorded.txt")
+
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+{
+  echo "ARGS=$*"
+  if [ -f "$PWD/prompt.txt" ]; then
+    echo "PROMPT_FILE=present"
+    cat "$PWD/prompt.txt"
+  else
+    echo "PROMPT_FILE=missing"
+  fi
+} > "` + recordFile + `"
+printf '{"entities_upsert":[],"rules_upsert":[],"lessons_learned":[],"refinements":[]}\n'
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	marker := "LARGE_PROMPT_MARKER_" + strings.Repeat("x", maxAgyInlinePromptBytes+1024)
+	client := &HarnessWorkerClient{
+		Harness: "agy",
+		Binary:  scriptPath,
+		Timeout: 10 * time.Second,
+	}
+	if _, err := client.Consolidate(context.Background(), DigestRequest{
+		Chunks: []DigestChunk{{ChunkID: "c-large", Content: marker}},
+	}); err != nil {
+		t.Fatalf("Consolidate(agy large) failed: %v", err)
+	}
+
+	recBytes, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := string(recBytes)
+	for _, must := range []string{"PROMPT_FILE=present", "--print=Read prompt.txt", "LARGE_PROMPT_MARKER_"} {
+		if !strings.Contains(rec, must) {
+			t.Fatalf("expected %q in recorded invocation (len=%d)", must, len(rec))
+		}
 	}
 }
 
