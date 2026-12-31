@@ -19,7 +19,7 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 | `internal/harness/` | Post-turn hook generators and installers (`claude-code`, `gemini-cli`, `codex`, `generic`), plus `watcher.go` (`log_watcher`) |
 | `skills/SKILL.md` | Universal agent shim (must stay strictly under 200 tokens) |
 | `.agents/` | Project-local agent rules (`.agents/rules/`) and installable skill (`.agents/skills/agent-cortex/`) |
-| `docs/` | Engineering specs (`SPEC.md`), roadmap (`ROADMAP.md`), ADRs (`docs/adr/`), and technical references (`architecture.md`, `security.md`, `sync.md`) |
+| `docs/` | Engineering specs (`SPEC.md`), roadmap (`ROADMAP.md`), ADRs (`docs/adr/`), and user guides (`install.md`, `harnesses.md`, `worker.md`, `security.md`, `sync.md`, `architecture.md`) |
 | `.github/workflows/` | GitHub Actions CI and cross-platform static release workflows |
 | `packaging/` | AUR (`PKGBUILD`, `.SRCINFO`) and Homebrew formula definitions |
 | `Makefile` | Unified build, lint, test, static-check, and install entrypoints |

@@ -1,30 +1,49 @@
-# Agent Cortex Security Model
+# Secrets & Security Model
 
-`agent-cortex` enforces zero-exposure secret handling so plaintext secrets never enter LLM context, CLI positional arguments, shell history, or agent-readable `stdout`/`stderr`.
+`agent-cortex` keeps plaintext secrets out of LLM context, CLI positional arguments, shell history, and agent-readable stdout/stderr. There is **no plaintext export command**.
 
-## Encrypted Vault (`vault.enc`)
+## Quick Usage
 
-- **Binary Format (`CRTXV1`)**:
-  - Bytes `0..5`: Magic header `CRTXV1`
-  - Bytes `6..37`: 32-byte CSPRNG salt
-  - Bytes `38..49`: 12-byte AES-256-GCM nonce
-  - Bytes `50..end`: AES-256-GCM ciphertext + tag authenticated with 38-byte AAD (`magic || salt`)
-- **KDF**: Argon2id (`time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32`).
-- **Atomic File Writes & Memory Hygiene**: Writes use temporary `0600` files with `Sync()` and `Rename()`, and `Vault.Open()` warns when `vault.enc` has group/other permission bits set (`mode & 0o077 != 0`). Mutable byte buffers (`passphrase`, decrypted/marshaled JSON `[]byte`, and `execproxy` scrub byte slices) are zeroed via `clear(...)` on close/return; note that Go `string` values in `VaultEntry` are immutable on the GC heap until reclaimed by the runtime.
-- **No Plaintext Export**: The `cortex secret` command group exposes only `set`, `import`, `list` (metadata only), `delete` (tombstone), and `rotate-passphrase` (alias `passwd`, atomic re-encryption without revealing values). Positional secret or passphrase arguments are rejected with exit code `2`.
+> **No `secret init` command:** `vault.enc` is created automatically on your first `cortex secret set`, `cortex secret import`, or encrypted `cortex sync push`.
+
+```bash
+# Store a secret (reads from --stdin, --from-clipboard, or no-echo /dev/tty prompt)
+cortex secret set api_token --scope prod --allow-bin curl --stdin < token.txt
+
+# Bulk-import from a .env file (without exposing values)
+cortex secret import .env --scope app
+
+# List metadata only (keys, scopes, allowed binaries)
+cortex secret list --scope prod
+
+# Inject by handle into an allowed command with scrubbed output
+cortex exec --target jena --env API_TOKEN={{secret:api_token}} -- curl -H "Authorization: Bearer $API_TOKEN" https://example.com
+
+# Rotate master passphrase or tombstone a secret
+cortex secret rotate-passphrase
+cortex secret delete api_token
+```
+
+Positional secret or passphrase arguments are rejected with exit code `2`.
 
 ## Passphrase Resolution Order
 
 1. `CORTEX_PASSPHRASE` environment variable (if set).
-2. If `secrets.unlock_method = "os_keyring"`, OS keyring lookup (`service = "agent-cortex"`, `account = "vault-master-key"`), falling back to `/dev/tty` if absent.
-3. If `secrets.unlock_method = "passphrase"`, direct `/dev/tty` no-echo prompt (`os.Stdin` is never used for passphrases so `--stdin` secret input never collides).
-4. On initial vault or encrypted sync setup, prompts via `/dev/tty` with confirmation for a shared user passphrase (never auto-generates an unshareable random local-only key).
+2. If `secrets.unlock_method = "os_keyring"`: OS keyring (`service = "agent-cortex"`, `account = "vault-master-key"`), falling back to `/dev/tty`.
+3. If `secrets.unlock_method = "passphrase"`: direct `/dev/tty` no-echo prompt (never reads from `stdin` so `--stdin` secret input never collides).
+4. On initial vault or encrypted sync setup, prompts via `/dev/tty` with confirmation (never generates an unshareable random local-only key).
 
-## Execution Broker (`cortex exec`)
+## Encrypted Vault (`vault.enc`)
 
-- **Canonical `allowed_bins` Enforcement**: `cortex secret set` and `cortex secret import` pin `--allow-bin` entries to canonical symlink-resolved absolute paths (warning if resolved outside trusted system directories `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). At execution time, `cortex exec` resolves target commands via `exec.LookPath` + `filepath.EvalSymlinks`; legacy bare binary allowlist entries resolve strictly within trusted system directories (never caller `PATH`), blocking `./curl`, `/tmp/curl`, and `PATH` hijacking with exit code `3`.
-- **`--target` Secret Scope Enforcement**: When `--target <entity>` is passed, every injected secret must have scope `"global"` or match the resolved target entity's canonical name or one of its active aliases (case-insensitive). Mismatched scopes are rejected with exit code `3` before spawning the child process.
-- **Environment Scrubbing**: Strips `CORTEX_PASSPHRASE` and Cortex LLM/sync credential variables from the inherited child environment unless explicitly bound by `--env`.
-- **Streaming Multi-Encoding Output Scrubber**: Buffers up to `maxPatternLen - 1` trailing bytes across `Write()` calls and replaces every injected secret in `raw`, `base64` (`StdEncoding`, `RawStdEncoding`, `URLEncoding`, `RawURLEncoding`), `hex` (lower/upper), and `url` (`QueryEscape`, `PathEscape`, plus lowercase `%xx` variants) with `[REDACTED:<key>]`. `Flush()` is called unconditionally on both `stdout` and `stderr` before propagating the child process exit code.
-- **Opt-In Metadata Audit Log**: Setting `secrets.audit_log = true` in `config.toml` appends local-only JSONL records to `<data_dir>/exec_audit.jsonl` (mode `0600`, never synced) containing `timestamp`, `keys`, optional `target`, resolved `binary`, `exit_code`, and `redacted` flag. Plaintext secret values and environment values are never logged.
-- **Exit-Code Passthrough**: Once spawned, the child process's exact exit code is propagated unchanged (for compatibility with shell scripts). Note that child exit codes `2` and `3` overlap with Cortex pre-exec failures (`2` for usage/validation errors, `3` for auth or policy denials); when an error occurs before exec, Cortex prints an `error:` diagnostic to `stderr`.
+- **Format (`CRTXV1`)**: `0..5` magic `CRTXV1`, `6..37` 32-byte salt, `38..49` 12-byte nonce, `50..end` AES-256-GCM ciphertext authenticated with 38-byte AAD (`magic || salt`).
+- **KDF**: Argon2id (`time=3`, `memory=64 MiB`, `threads=4`, `keyLen=32`).
+- **File & memory hygiene**: Atomic `0600` temp-file writes (`Sync` + `Rename`), permission warning if `mode & 0o077 != 0`, and `clear(...)` zeroing on mutable byte buffers (Go `string` fields remain immutable until GC).
+
+## Execution Broker Safeguards (`cortex exec`)
+
+- **Canonical `allowed_bins`**: `--allow-bin` pins entries to symlink-resolved absolute paths (warns outside trusted system dirs `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). Execution resolves commands via `exec.LookPath` + `EvalSymlinks`; legacy bare names resolve strictly in trusted system dirs, blocking `./curl`, `/tmp/curl`, and `PATH` hijacking (exit `3`).
+- **Target scope enforcement**: With `--target <entity>`, every injected secret must have scope `global` or match the entity's canonical name or active alias (case-insensitive); mismatches exit `3` before spawning.
+- **Environment scrubbing**: Strips `CORTEX_PASSPHRASE` and Cortex LLM/sync credential env vars from the child unless explicitly bound via `--env`.
+- **Streaming multi-encoding scrubber**: Redacts injected values across `raw`, `base64` (std/raw/URL/rawURL), `hex` (lower/upper), and `url` (query/path/lowercase `%xx`) as `[REDACTED:<key>]`, buffering across write boundaries and flushing both `stdout` and `stderr` before exiting.
+- **Opt-in metadata audit log**: `secrets.audit_log = true` writes local-only `0600` JSONL records to `<data_dir>/exec_audit.jsonl` (`timestamp`, `keys`, `target`, `binary`, `exit_code`, `redacted`). Never logs secret values.
+- **Exit-code passthrough**: Propagates the spawned child's exact exit code unchanged. Pre-exec Cortex errors print `error:` to `stderr` (`2` usage, `3` auth/policy denial).

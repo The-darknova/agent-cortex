@@ -1,26 +1,17 @@
-# Agent Cortex Installation Guide
+# Installation Guide
 
-`agent-cortex` compiles to a single pure-Go static CLI binary (`cortex`, `CGO_ENABLED=0`) with no external runtime dependencies and no MCP server.
-
-## Prerequisites & Supported Platforms
+`agent-cortex` ships as a single CGO-free static binary (`cortex`, `CGO_ENABLED=0`) with no runtime dependencies and no MCP server.
 
 - **Supported platforms**: Linux (`amd64`, `arm64`) and macOS (`amd64`, `arm64`).
-- **Pre-built release binaries**: Static (`CGO_ENABLED=0`) binaries with zero runtime dependencies.
-- **Building from source**: Requires **Go 1.26+** (`go.mod` targets `go 1.26.0`).
+- **Source builds**: Require **Go 1.26+** (`go.mod` targets `go 1.26.0`).
 
 ## Method 1: Pre-built Static Binary (GitHub Releases)
 
-Download the archive for your OS/architecture and `SHA256SUMS` from [GitHub Releases](https://github.com/The-darknova/agent-cortex/releases).
-
-Each archive is named `agent-cortex_<tag>_<os>_<arch>.tar.gz` and bundles:
-- `cortex` (static binary)
-- `SKILL.md` (universal agent skill)
-- `completions/{cortex.bash,_cortex,cortex.fish}`
-- `README.md` and `LICENSE`
+Download the archive for your OS/arch and `SHA256SUMS` from [GitHub Releases](https://github.com/The-darknova/agent-cortex/releases). Each archive bundles `cortex`, `SKILL.md`, shell completions, `README.md`, and `LICENSE`.
 
 ```bash
-# Replace TAG, OS (linux|darwin), and ARCH (amd64|arm64) as needed.
-TAG="v0.1.0"
+# Set TAG to the latest release tag shown on GitHub Releases (e.g. v0.1.2).
+TAG="<latest-tag>"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -32,48 +23,49 @@ BASE_URL="https://github.com/The-darknova/agent-cortex/releases/download/${TAG}"
 
 curl -fsSLO "${BASE_URL}/${ARCHIVE}"
 curl -fsSLO "${BASE_URL}/SHA256SUMS"
+grep " ${ARCHIVE}$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
 
-# Verify checksum (Linux: sha256sum, macOS: shasum -a 256)
-grep " ${ARCHIVE}$" SHA256SUMS | sha256sum -c -
-# macOS alternative:
-# grep " ${ARCHIVE}$" SHA256SUMS | shasum -a 256 -c -
-
-# Extract and install into ~/.local/bin (or /usr/local/bin)
 tar -xzf "${ARCHIVE}"
 mkdir -p ~/.local/bin
 install -m 0755 cortex ~/.local/bin/cortex
 ```
 
-## Method 2: `go install` (Go 1.26+)
+## Method 2: Arch Linux (`PKGBUILD`)
+
+From a cloned repo (or the extracted `agent-cortex_<tag>_packaging.tar.gz` release archive):
+
+```bash
+cd packaging/aur
+makepkg -si
+```
+
+Installs `/usr/bin/cortex`, `SKILL.md`, `README.md`, `LICENSE`, and system shell completions.
+
+## Method 3: Homebrew (macOS / Linux)
+
+```bash
+brew install --build-from-source packaging/homebrew/agent-cortex.rb
+```
+
+Builds `cortex` with `CGO_ENABLED=0`, installs `SKILL.md` in `pkgshare`, and generates shell completions.
+
+## Method 4: `go install` (Go 1.26+)
 
 ```bash
 CGO_ENABLED=0 go install github.com/The-darknova/agent-cortex/cmd/cortex@latest
-```
-
-Make sure `$(go env GOPATH)/bin` is on your `PATH`:
-
-```bash
 export PATH="$(go env GOPATH)/bin:$PATH"
 ```
 
-## Method 3: Build & Install from Source
+## Method 5: Build from Source
 
 ```bash
 git clone https://github.com/The-darknova/agent-cortex.git
 cd agent-cortex
-
-# Build static bin/cortex and symlink ~/.local/bin/cortex and ~/.agents/skills/agent-cortex
-make install
+make check    # Optional: run go vet, -race tests, static tests, and build
+make install  # Builds bin/cortex and symlinks ~/.local/bin/cortex and ~/.agents/skills/agent-cortex
 ```
 
-To run the full verification suite (`go vet`, race tests, static tests, and static build) before installing:
-
-```bash
-make check
-make install
-```
-
-Manual build fallback (without `make`):
+Manual fallback without `make`:
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o cortex ./cmd/cortex
@@ -81,103 +73,44 @@ mkdir -p ~/.local/bin
 install -m 0755 cortex ~/.local/bin/cortex
 ```
 
-## Method 4: Arch Linux (`PKGBUILD`)
+## Post-Install Checklist
 
-From a cloned repository (or the extracted `agent-cortex_<tag>_packaging.tar.gz` release archive):
+1. **Ensure `~/.local/bin` is on `PATH`** (skip if installed via Arch/Homebrew):
+   ```bash
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+2. **Initialize and verify**:
+   ```bash
+   cortex version
+   cortex init
+   cortex config validate
+   cortex doctor
+   ```
+   `cortex init` creates `~/.config/cortex/config.toml` and SQLite stores under `~/.local/share/cortex`. An initial `[warn] llm_worker` in `cortex doctor` is expected because the default worker (`gemini`) requires `CORTEX_LLM_KEY`; switch to a local harness or Ollama in [worker.md](worker.md) to clear it without an API key.
+3. **Optional shell completions** (already installed for Arch/Homebrew):
+   ```bash
+   source <(cortex completion bash)              # Bash
+   cortex completion zsh > "${fpath[1]}/_cortex" # Zsh
+   cortex completion fish | source               # Fish
+   ```
+4. **Install the global agent skill** (`make install` does this automatically):
+   Copy or symlink `SKILL.md` (from release tarball, `packaging/aur`, Homebrew `pkgshare`, or `.agents/skills/agent-cortex`) into `~/.agents/skills/agent-cortex`.
 
-```bash
-cd packaging/aur
-makepkg -si
-```
+## Next Steps
 
-This builds and tests `cortex` with `CGO_ENABLED=0` and installs:
-- `/usr/bin/cortex`
-- `/usr/share/doc/agent-cortex/SKILL.md` and `README.md`
-- `/usr/share/licenses/agent-cortex/LICENSE`
-- Bash, Zsh, and Fish completions in the standard system directories
+- [Config & Harnesses](harnesses.md): wire up automatic turn capture (`agy`, `claude-code`, `codex`, `gemini-cli`, or `log_watcher`).
+- [Consolidation & Worker LLMs](worker.md): choose a worker provider and enable `cortex schedule install`.
+- [Secrets & Security](security.md): store secrets and run brokered commands with `cortex exec`.
+- [Multi-PC Sync](sync.md): configure Turso, S3/R2/MinIO, or SSH/SFTP sync.
 
-## Method 5: Homebrew Formula (macOS / Linux)
+## Upgrading & Uninstalling
 
-From a cloned repository:
-
-```bash
-brew install --build-from-source packaging/homebrew/agent-cortex.rb
-```
-
-This builds `cortex` with `CGO_ENABLED=0`, installs `SKILL.md` under `pkgshare`, and generates shell completions automatically.
-
-## Post-Install Setup & Verification
-
-### 1. Ensure `cortex` Is on `PATH`
-
-If you installed to `~/.local/bin`, ensure it is exported in your shell profile (`~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`):
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-### 2. Verify, Initialize, and Run Diagnostics
+Upgrade by repeating the method you installed with (`makepkg -si`, `brew reinstall --build-from-source ...`, `go install ...@latest`, `git pull && make install`, or downloading the newer tarball).
 
 ```bash
-cortex version
-cortex init
-cortex config validate
-cortex doctor
+rm -f ~/.local/bin/cortex ~/.agents/skills/agent-cortex # Source / manual install
+pacman -R agent-cortex                                  # Arch Linux
+brew uninstall agent-cortex                             # Homebrew
 ```
 
-`cortex init` creates `~/.config/cortex/config.toml` and initializes `cortex.db` and `staging.db` under `~/.local/share/cortex`.
-
-### 3. Shell Completions (Optional)
-
-If you installed via `make install`, `go install`, or a release tarball:
-
-```bash
-# Bash
-source <(cortex completion bash)
-
-# Zsh
-cortex completion zsh > "${fpath[1]}/_cortex"
-
-# Fish
-cortex completion fish | source
-```
-
-### 4. Agent Skill & Harness Integration
-
-- `make install` automatically symlinks `.agents/skills/agent-cortex` to `~/.agents/skills/agent-cortex`. For other install methods, copy `SKILL.md` (bundled in release archives, `packaging/aur`, Homebrew `pkgshare`, or `skills/SKILL.md` in the repo) into your agent skills directory.
-- Install post-turn ingestion hooks for supported harnesses:
-
-```bash
-cortex harness list
-cortex harness install claude-code   # or gemini-cli, codex, generic
-```
-
-### 5. Next Steps
-
-- **Multi-PC Remote Sync**: Follow [docs/sync.md](sync.md) to configure Turso, S3/R2/MinIO, or SSH/SFTP sync.
-- **Periodic Consolidation**: Run `cortex schedule install` to install a `systemd --user` timer or cron job.
-
-## Upgrading
-
-- **GitHub Releases**: Repeat Method 1 with the newer tag and checksum.
-- **`go install`**: Re-run `CGO_ENABLED=0 go install github.com/The-darknova/agent-cortex/cmd/cortex@latest`.
-- **Source (`make install`)**: Pull the latest commits and run `make install` (symlinks update in place).
-- **Arch Linux (`PKGBUILD`)**: Pull the updated `packaging/aur/PKGBUILD` (or extract the new `agent-cortex_<tag>_packaging.tar.gz`) and run `makepkg -si`.
-- **Homebrew**: Run `brew reinstall --build-from-source packaging/homebrew/agent-cortex.rb` after updating the formula.
-
-## Uninstalling
-
-Remove only the binary, symlinks, or package:
-
-```bash
-# Source (make install) or manual ~/.local/bin install
-rm -f ~/.local/bin/cortex ~/.agents/skills/agent-cortex
-
-# Arch Linux
-pacman -R agent-cortex
-
-# Homebrew
-brew uninstall agent-cortex
-```
-
-Your configuration (`~/.config/cortex`) and local databases/vault (`~/.local/share/cortex`) are **not** deleted when uninstalling the binary. Remove them manually only if you want to wipe all local Cortex state.
+Uninstall never deletes `~/.config/cortex` or `~/.local/share/cortex`. Remove them manually only if you want to wipe local state and encrypted secrets.
