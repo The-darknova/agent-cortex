@@ -6,7 +6,7 @@ Local-first shared memory, zero-exposure secrets broker, and multi-PC sync CLI f
 
 - **Two-Tier SQLite Memory** (`modernc.org/sqlite`): `cortex.db` stores permanent, curated entities, aliases, relations, and rules (synced). `staging.db` stores raw local turns and command output (never synced, auto-purged after `pipeline.staging_ttl_hours`).
 - **Zero-Exposure Secrets** (`vault.enc` + `cortex exec`): Secrets are encrypted with `CRTXV1` (Argon2id + AES-256-GCM), never printed as plaintext, and injected into child commands by handle (`{{secret:key}}`) with streaming multi-encoding output scrubbing.
-- **Optional Consolidation & Sync**: `cortex digest` distills staging turns into `cortex.db` using your AI subscription CLI (`harness`: `agy`, `claude-code`, `codex`, `gemini-cli`) or HTTP LLM (`gemini`, `openai`, `ollama`). `cortex sync` merges `cortex.db` and ciphertext `vault.enc` across PCs via `turso`, `s3`, or `ssh`.
+- **Optional Consolidation & Sync**: `cortex digest` distills staging turns into `cortex.db` using your AI subscription CLI (`harness`: `agy`, `claude-code`, `codex`, `gemini-cli`) or HTTP LLM (`gemini`, `openai`, `ollama`). `cortex sync` merges `cortex.db` and ciphertext `vault.enc` across PCs via `local`, `turso`, `s3`, or `ssh`.
 
 ## Install
 

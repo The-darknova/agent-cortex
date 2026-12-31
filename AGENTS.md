@@ -15,7 +15,7 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 | `internal/vault/` | `CRTXV1` Argon2id + AES-256-GCM vault, keyring/TTY/clipboard handling |
 | `internal/execproxy/` | Brokered child-process runner (`cortex exec`), canonical `allowed_bins`, and streaming multi-encoding scrubber |
 | `internal/pipeline/` | 4-stage consolidation (`digest`), `gemini`/`openai`/`ollama` HTTP workers, review queue, and scheduler |
-| `internal/sync/` | `SyncBackend` (`ssh`, `s3`, `turso`), encrypted remote DB transport, vault LWW merge (`vault_merge.go`), and row-level LWW merge with tombstones |
+| `internal/sync/` | `SyncBackend` (`local`, `ssh`, `s3`, `turso`), encrypted remote DB transport, vault LWW merge (`vault_merge.go`), and row-level LWW merge with tombstones |
 | `internal/harness/` | Post-turn hook generators and installers (`claude-code`, `gemini-cli`, `codex`, `generic`), plus `watcher.go` (`log_watcher`) |
 | `skills/SKILL.md` | Universal agent shim (must stay strictly under 200 tokens) |
 | `.agents/` | Project-local agent rules (`.agents/rules/`) and installable skill (`.agents/skills/agent-cortex/`) |

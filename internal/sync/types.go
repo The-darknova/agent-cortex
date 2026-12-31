@@ -66,7 +66,7 @@ type Manifest struct {
 // PassphraseProvider supplies the shared passphrase for remote DB encryption and vault LWW merge.
 type PassphraseProvider func() ([]byte, error)
 
-// SyncBackend defines the pluggable remote persistence contract (ssh, s3, turso).
+// SyncBackend defines the pluggable remote persistence contract (local, ssh, s3, turso).
 type SyncBackend interface {
 	Name() string
 	Push(ctx context.Context, snapshot *SyncSnapshot, vaultBytes []byte) error
@@ -82,6 +82,8 @@ type OptimisticSyncBackend interface {
 // NewBackend constructs the configured SyncBackend.
 func NewBackend(cfg config.SyncConfig, passFn PassphraseProvider) (SyncBackend, error) {
 	switch cfg.Backend {
+	case "local":
+		return NewLocalBackend(cfg, passFn), nil
 	case "ssh":
 		return NewSSHBackend(cfg, passFn), nil
 	case "s3":

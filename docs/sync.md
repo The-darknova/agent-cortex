@@ -83,7 +83,21 @@ ssh_remote_dir = "~/.local/share/cortex-sync"
 ssh_known_hosts_path = "~/.ssh/known_hosts"
 ```
 
+#### Option D: Local Directory (SSH Host Self-Sync / Shared Mount)
+
+If `cortex` is also installed on the SSH sync host server itself (or uses a shared filesystem mount), use `backend = "local"` pointed at the **same** directory your remote PCs use for `ssh_remote_dir` (never `core.data_dir`). It uses the exact same `manifest.json`, `blobs/`, and `.cortex-sync.lock` protocol as `ssh` with no loopback SSH required:
+
+```toml
+[sync]
+backend = "local"
+local_dir = "~/.local/share/cortex-sync"
+encrypt_remote_db = true
+auto_sync_on_digest = false
+```
+
 ### 3. Push from PC #1
+
+
 
 ```bash
 cortex config validate
@@ -127,3 +141,4 @@ Set `auto_sync_on_digest = true` under `[sync]` so `cortex digest` pushes automa
 | **`turso`** | Hrana HTTP (`/v2/pipeline`): `cortex_sync_blobs` (encrypted) or normalized SQL tables (plaintext), plus `cortex_vault_blobs` and `cortex_sync_meta` | `BEGIN IMMEDIATE` + CAS `UPDATE cortex_sync_meta ... WHERE value = ?` (`ROLLBACK` on `0` rows) |
 | **`s3`** | AWS SigV4 HTTP: `blobs/snapshot-<sha>.{enc,json}`, `blobs/vault-<sha>.enc`, `manifest.json` | Conditional `PUT` with `If-Match: <ETag>` (or `If-None-Match: *`); HTTP `412` -> `ErrSyncConflict` |
 | **`ssh`** | Pure-Go SFTP with `known_hosts`: `blobs/` + atomic `.tmp` + `PosixRename` `manifest.json` (`0600`) | Exclusive `.cortex-sync.lock` (2m stale timeout) + `manifest.UpdatedAt` match check |
+| **`local`** | Direct filesystem (`sync.local_dir`, identical layout to `ssh`): `blobs/` + atomic `manifest.json` (`0600`) | Exclusive `.cortex-sync.lock` (2m stale timeout) + `manifest.UpdatedAt` match check |

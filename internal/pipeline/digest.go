@@ -729,6 +729,8 @@ func clipSnippet(s string, maxChars int) string {
 
 func isSyncConfigured(sc config.SyncConfig) bool {
 	switch sc.Backend {
+	case "local":
+		return strings.TrimSpace(sc.LocalDir) != ""
 	case "ssh":
 		return strings.TrimSpace(sc.SSHHost) != ""
 	case "s3":

@@ -31,6 +31,10 @@ func newConfigCmd(app *App) *cobra.Command {
 			if c.Pipeline.WorkerHarness != "" {
 				workerHarnessLine = fmt.Sprintf("pipeline.worker_harness=%s\n", c.Pipeline.WorkerHarness)
 			}
+			syncLocalDirLine := ""
+			if c.Sync.Backend == "local" {
+				syncLocalDirLine = fmt.Sprintf("sync.local_dir=%s\n", c.Sync.LocalDir)
+			}
 			_, err := fmt.Fprintf(app.Stdout,
 				"config_path=%s\n"+
 					"core.data_dir=%s\n"+
@@ -52,6 +56,7 @@ func newConfigCmd(app *App) *cobra.Command {
 					"secrets.scrub_encodings=%s\n"+
 					"secrets.audit_log=%t\n"+
 					"sync.backend=%s\n"+
+					"%s"+
 					"sync.auto_sync_on_digest=%t\n"+
 					"sync.encrypt_remote_db=%t\n",
 				app.ConfigPath,
@@ -74,6 +79,7 @@ func newConfigCmd(app *App) *cobra.Command {
 				strings.Join(c.Secrets.ScrubEncodings, ","),
 				c.Secrets.AuditLog,
 				c.Sync.Backend,
+				syncLocalDirLine,
 				c.Sync.AutoSyncOnDigest,
 				c.Sync.EncryptRemoteDB,
 			)

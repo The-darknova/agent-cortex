@@ -377,6 +377,17 @@ func checkDoctorSync(ctx context.Context, app *App, checkRemote bool) DoctorChec
 	status := "ok"
 	notes := []string{"backend=" + sc.Backend}
 	switch sc.Backend {
+	case "local":
+		if strings.TrimSpace(sc.LocalDir) == "" {
+			status = "warn"
+			notes = append(notes, "local_dir not configured")
+		} else {
+			notes = append(notes, "dir="+sc.LocalDir)
+			if info, err := os.Stat(sc.LocalDir); err == nil && !info.IsDir() {
+				status = "warn"
+				notes = append(notes, "local_dir is not a directory")
+			}
+		}
 	case "ssh":
 		if strings.TrimSpace(sc.SSHHost) == "" {
 			status = "warn"

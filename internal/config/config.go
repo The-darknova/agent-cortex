@@ -80,6 +80,7 @@ type SyncConfig struct {
 	Backend           string `toml:"backend" json:"backend"`
 	AutoSyncOnDigest  bool   `toml:"auto_sync_on_digest" json:"auto_sync_on_digest"`
 	EncryptRemoteDB   bool   `toml:"encrypt_remote_db" json:"encrypt_remote_db"`
+	LocalDir          string `toml:"local_dir" json:"local_dir"`
 	SSHHost           string `toml:"ssh_host" json:"ssh_host"`
 	SSHPort           int    `toml:"ssh_port" json:"ssh_port"`
 	SSHUser           string `toml:"ssh_user" json:"ssh_user"`
@@ -136,6 +137,7 @@ func DefaultConfig() *Config {
 			Backend:           "none",
 			AutoSyncOnDigest:  false,
 			EncryptRemoteDB:   true,
+			LocalDir:          "~/.local/share/cortex-sync",
 			SSHHost:           "",
 			SSHPort:           22,
 			SSHUser:           "",
@@ -235,6 +237,13 @@ func (c *Config) ExpandPaths() error {
 			return fmt.Errorf("pipeline.worker_harness_bin: %w", err)
 		}
 		c.Pipeline.WorkerHarnessBin = expanded
+	}
+	if c.Sync.LocalDir != "" {
+		expanded, err := ExpandPath(strings.TrimSpace(c.Sync.LocalDir))
+		if err != nil {
+			return fmt.Errorf("sync.local_dir: %w", err)
+		}
+		c.Sync.LocalDir = expanded
 	}
 	if c.Sync.SSHKeyPath != "" {
 		expanded, err := ExpandPath(strings.TrimSpace(c.Sync.SSHKeyPath))
@@ -485,8 +494,23 @@ func (c *Config) Validate() error {
 			seen[enc] = struct{}{}
 		}
 	}
-	if !slices.Contains([]string{"ssh", "s3", "turso", "none"}, c.Sync.Backend) {
-		errs = append(errs, fmt.Sprintf("sync.backend must be one of ssh, s3, turso, none (got %q)", c.Sync.Backend))
+	if !slices.Contains([]string{"local", "ssh", "s3", "turso", "none"}, c.Sync.Backend) {
+		errs = append(errs, fmt.Sprintf("sync.backend must be one of local, ssh, s3, turso, none (got %q)", c.Sync.Backend))
+	}
+	if strings.ContainsAny(c.Sync.LocalDir, "\r\n\x00") {
+		errs = append(errs, "sync.local_dir must not contain newlines or NUL bytes")
+	}
+	if c.Sync.Backend == "local" {
+		localDir := strings.TrimSpace(c.Sync.LocalDir)
+		if localDir == "" {
+			errs = append(errs, "sync.local_dir must not be empty when sync.backend is \"local\"")
+		} else if dataDir := strings.TrimSpace(c.Core.DataDir); dataDir != "" {
+			absLocal, err1 := filepath.Abs(localDir)
+			absData, err2 := filepath.Abs(dataDir)
+			if err1 == nil && err2 == nil && filepath.Clean(absLocal) == filepath.Clean(absData) {
+				errs = append(errs, "sync.local_dir must not be the same directory as core.data_dir")
+			}
+		}
 	}
 	if c.Sync.SSHPort < 1 || c.Sync.SSHPort > 65535 {
 		errs = append(errs, fmt.Sprintf("sync.ssh_port must be in 1..65535 (got %d)", c.Sync.SSHPort))

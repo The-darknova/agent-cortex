@@ -362,3 +362,66 @@ func TestDoctorHarnessWorkerCheck(t *testing.T) {
 		t.Fatalf("llm_worker = %+v, want ok harness=agy", lc)
 	}
 }
+
+func TestDoctorAndCLILocalSync(t *testing.T) {
+	t.Setenv("CORTEX_PASSPHRASE", "local-cli-sync-pass")
+	tmp := t.TempDir()
+	hubDir := filepath.Join(tmp, "hub")
+	dataA := filepath.Join(tmp, "data-a")
+	dataB := filepath.Join(tmp, "data-b")
+	cfgA := filepath.Join(tmp, "a.toml")
+	cfgB := filepath.Join(tmp, "b.toml")
+
+	makeCfg := func(dataDir, localDir string) string {
+		return "[core]\ndata_dir = \"" + dataDir + "\"\n" +
+			"[secrets]\nunlock_method = \"passphrase\"\n" +
+			"[sync]\nbackend = \"local\"\nlocal_dir = \"" + localDir + "\"\nencrypt_remote_db = true\n"
+	}
+	if err := os.WriteFile(cfgA, []byte(makeCfg(dataA, hubDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgB, []byte(makeCfg(dataB, hubDir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := ExecuteArgs(args, strings.NewReader(""), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errOut := run("--config", cfgA, "init"); code != 0 {
+		t.Fatalf("init A failed: %s", errOut)
+	}
+	if code, _, errOut := run("--config", cfgB, "init"); code != 0 {
+		t.Fatalf("init B failed: %s", errOut)
+	}
+	if code, out, errOut := run("--config", cfgA, "--json", "doctor", "--check-remote"); code != 0 {
+		t.Fatalf("doctor A failed: code=%d out=%s err=%s", code, out, errOut)
+	} else {
+		var resp struct {
+			Checks []DoctorCheck `json:"checks"`
+		}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatal(err)
+		}
+		sc := findDoctorCheck(t, resp.Checks, "sync")
+		if sc.Status != "ok" || !strings.Contains(sc.Detail, "backend=local") {
+			t.Fatalf("sync check = %+v, want ok backend=local", sc)
+		}
+	}
+
+	// Push from A, pull from B, verify entity arrived.
+	if code, _, errOut := run("--config", cfgA, "entity", "set", "hub-host", "--type", "host", "--summary", "Synced locally"); code != 0 {
+		t.Fatalf("entity set failed: %s", errOut)
+	}
+	if code, _, errOut := run("--config", cfgA, "sync", "push"); code != 0 {
+		t.Fatalf("sync push A failed: %s", errOut)
+	}
+	if code, _, errOut := run("--config", cfgB, "sync", "pull"); code != 0 {
+		t.Fatalf("sync pull B failed: %s", errOut)
+	}
+	if code, out, errOut := run("--config", cfgB, "entity", "get", "hub-host"); code != 0 || !strings.Contains(out, "Synced locally") {
+		t.Fatalf("entity get B failed: code=%d out=%q err=%s", code, out, errOut)
+	}
+}

@@ -12,7 +12,7 @@ Run `cortex init` to generate defaults, `cortex config show` to inspect effectiv
 | `[harnesses]` | `enabled`, `auto_ingest`, `capture_mode` (`post_turn_hook` or `log_watcher`), `watch_dirs`, `watch_poll_seconds` | This guide |
 | `[pipeline]` | Digest schedule, staging TTL, worker provider/model/harness, confidence gating, scheduler backend | [worker.md](worker.md) |
 | `[secrets]` | `unlock_method` (`os_keyring` or `passphrase`), `scrub_encodings`, `audit_log` | [security.md](security.md) |
-| `[sync]` | `backend` (`none`, `turso`, `s3`, `ssh`), `encrypt_remote_db`, `auto_sync_on_digest`, backend targets | [sync.md](sync.md) |
+| `[sync]` | `backend` (`none`, `local`, `turso`, `s3`, `ssh`), `encrypt_remote_db`, `auto_sync_on_digest`, backend targets | [sync.md](sync.md) |
 
 > **Important:** `harnesses.enabled` and `harnesses.auto_ingest` are declarative metadata in `config.toml`. Changing them alone does **not** install hooks or start watching files; follow the setup steps below to capture turns automatically.
 

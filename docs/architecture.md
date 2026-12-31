@@ -12,7 +12,7 @@ AI Agents / Hooks / log_watcher
    |                       cortex digest
    |                     (Stage 1..4 + worker)
    |                             v
-   +--> cortex recall <----- cortex.db <----> cortex sync (turso | s3 | ssh)
+   +--> cortex recall <----- cortex.db <----> cortex sync (local | turso | s3 | ssh)
    |
    +--> cortex exec <------- vault.enc (CRTXV1, ciphertext-only sync)
 ```

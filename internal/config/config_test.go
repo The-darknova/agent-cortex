@@ -169,6 +169,9 @@ func TestValidationRules(t *testing.T) {
 		{"invalid scrub_encoding", func(c *Config) { c.Secrets.ScrubEncodings = []string{"rot13"} }, "scrub_encodings"},
 		{"dup scrub_encoding", func(c *Config) { c.Secrets.ScrubEncodings = []string{"raw", "raw"} }, "duplicate"},
 		{"bad sync backend", func(c *Config) { c.Sync.Backend = "gdrive" }, "sync.backend"},
+		{"local backend empty local_dir", func(c *Config) { c.Sync.Backend = "local"; c.Sync.LocalDir = "  " }, "sync.local_dir"},
+		{"local backend equals data_dir", func(c *Config) { c.Sync.Backend = "local"; c.Sync.LocalDir = c.Core.DataDir }, "core.data_dir"},
+		{"local backend control char", func(c *Config) { c.Sync.LocalDir = "/tmp/bad\ndir" }, "sync.local_dir"},
 		{"ssh_port 0", func(c *Config) { c.Sync.SSHPort = 0 }, "ssh_port"},
 		{"ssh_port > 65535", func(c *Config) { c.Sync.SSHPort = 70000 }, "ssh_port"},
 	}
@@ -275,5 +278,25 @@ worker_harness = "claude"
 	cfg.Pipeline.WorkerHarnessArgs = []string{"--effort\nlow"}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected newline in worker_harness_args rejection")
+	}
+}
+
+func TestConfigLocalSyncTildeExpansion(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Sync.Backend = "local"
+	cfg.Sync.LocalDir = "~/custom-cortex-sync"
+	if err := cfg.ExpandPaths(); err != nil {
+		t.Fatalf("ExpandPaths: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	want := filepath.Join(home, "custom-cortex-sync")
+	if cfg.Sync.LocalDir != want {
+		t.Fatalf("Sync.LocalDir = %q, want %q", cfg.Sync.LocalDir, want)
 	}
 }
